@@ -1,116 +1,139 @@
+use std::future::Future;
+use std::pin::Pin;
 use std::process::Stdio;
 use tokio::io::{self, BufReader, AsyncRead, BufWriter, AsyncWrite, AsyncBufReadExt, AsyncWriteExt};
-use tokio::io::{Stdin, Stdout};
 use tokio::sync::mpsc::{self, Sender, Receiver};
-use tokio::process::{Command, ChildStdin, ChildStdout};
+use tokio::process::Command;
 use tokio::select;
 use tokio::task::JoinHandle;
 
-enum HookReq {
+enum Received {
     ReqData(String),
     RspData(String),
 }
 
-enum HookRsp {
-    InjectOutput(String),
+enum Action {
+    SendOutput(String),
     Nop,
 }
 
-struct ReqPipe;
-struct RspPipe;
+struct RequestPipe;
+struct ResponsePipe;
 
-trait HookReqGenerator {
-    fn req(self, line: String) -> HookReq;
+trait PipeIncoming {
+    fn received(&self, line: String) -> Received;
 }
 
-impl HookReqGenerator for ReqPipe {
-    fn req(self, line: String) -> HookReq {
-        HookReq::ReqData(line)
+impl PipeIncoming for RequestPipe {
+    fn received(&self, line: String) -> Received {
+        Received::ReqData(line)
     }
 }
 
-impl HookReqGenerator for RspPipe {
-    fn req(self, line: String) -> HookReq {
-        HookReq::RspData(line)
+impl PipeIncoming for ResponsePipe {
+    fn received(&self, line: String) -> Received {
+        Received::RspData(line)
     }
 }
 
-struct WatchedPipe<G, I, O>
-where
-    G: HookReqGenerator + 'static,
-    I: AsyncRead + Unpin + Send + 'static,
-    O: AsyncWrite + Unpin + Send  + 'static,
+struct WatchedPipe
 {
-    input: Option<BufReader<I>>,
-    output: Option<BufWriter<O>>,
-    hook_req: Option<Sender<HookReq>>,
-    hook_rsp: Option<Receiver<HookRsp>>,
-    hook_req_generator: G,
+    task: Option<Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>>,
     handle: Option<JoinHandle<()>>,
 }
 
-impl<G, I, O> WatchedPipe<G, I, O>
-where
-    G: HookReqGenerator + 'static,
-    I: AsyncRead + Unpin + Send + 'static,
-    O: AsyncWrite + Unpin + Send + 'static,
+impl WatchedPipe
 {
-    pub fn new(hook_req_generator: G, input: I, output: O, hook_req: Sender<HookReq>, hook_rsp: Receiver<HookRsp>) -> Self {
+    pub fn new<G, I, O>(
+        pipe_incoming: G,
+        input: I,
+        output: O,
+        incoming_tx: Sender<Received>,
+        outgoing_rx: Receiver<Action>
+    ) -> Self
+    where
+        G: PipeIncoming + Send + 'static,
+        I: AsyncRead + Unpin + Send + 'static,
+        O: AsyncWrite + Unpin + Send + 'static,
+    {
+        let task = {
+            // Move values into the closure
+            let reader = BufReader::new(input);   // Wrap input with BufReader
+            let writer = BufWriter::new(output); // Wrap output with BufWriter
+
+            Box::new(move || {
+                let future = WatchedPipe::main_loop(
+                    reader,
+                    writer,
+                    incoming_tx,
+                    outgoing_rx,
+                    pipe_incoming,
+                );
+                Box::pin(future) as Pin<Box<dyn Future<Output = ()> + Send>>
+            })
+        };
+
         Self {
-            input: Some(io::BufReader::new(input)),
-            output: Some(io::BufWriter::new(output)),
-            hook_req: Some(hook_req),
-            hook_rsp: Some(hook_rsp),
-            hook_req_generator: hook_req_generator,
+            task: Some(task),
             handle: None,
         }
     }
 
-    pub fn run(&mut self) {
-        if let (Some(mut input), Some(mut output), Some(mut tx), Some(mut rx)) = (
-            self.input.take(),
-            self.output.take(),
-            self.hook_req.take(),
-            self.hook_rsp.take(),
-        ) {
-            let handle = tokio::spawn(async move {
-                loop {
-                    let mut line = String::new();
-                    select! {
-                        len_or_err = input.read_line(&mut line) => {
-                            match len_or_err {
-                                Ok(0) => {
-                                    break;
-                                }
-                                Ok (n) => {
-                                    // TODO: Req or RSP depends on instance
-                                    tx.send(self.hook_req_generator.req(line)).await.expect("Failed to send line to hook");
-                                }
-                                Err(e) => {
-                                    eprintln!("Error reading data: {}", e);
-                                    break;
-                                }
-                            }
+    async fn main_loop<G, I, O>(
+        mut input: BufReader<I>,
+        mut output: BufWriter<O>,
+        incoming_tx: Sender<Received>,
+        mut outgoing_rx: Receiver<Action>,
+        pipe_incoming: G,
+    )
+    where
+        G: PipeIncoming + 'static,
+        I: AsyncRead + Unpin + Send + 'static,
+        O: AsyncWrite + Unpin + Send + 'static,
+    {
+        loop {
+            let mut line = String::new();
+            select! {
+                len_or_err = input.read_line(&mut line) => {
+                    match len_or_err {
+                        Ok(0) => {
+                            break;
                         }
-
-                        maybe_rsp = rx.recv() => {
-                            match maybe_rsp {
-                                Some(HookRsp::Nop) => {
-                                }
-                                Some(HookRsp::InjectOutput(outLine)) => {
-                                    output.write(outLine.as_bytes()).await;
-                                    output.flush().await;
-                                }
-                                None => {
-                                    eprintln!("Channel is closed");
-                                    break;
-                                }
-                            }
+                        Ok (_n) => {
+                            incoming_tx.send(pipe_incoming.received(line)).await
+                                .expect("Failed to send line to incoming channel");
+                        }
+                        Err(e) => {
+                            eprintln!("Error reading data: {}", e);
+                            break;
                         }
                     }
                 }
-            });
-            self.handle = Some(handle);
+
+                maybe_rsp = outgoing_rx.recv() => {
+                    match maybe_rsp {
+                        Some(Action::Nop) => {
+                        }
+                        Some(Action::SendOutput(out_line)) => {
+                            let err = "Failed to send outgoing action to pipe";
+                            output.write(out_line.as_bytes()).await
+                                .expect(err);
+                            output.flush().await
+                                .expect(err);
+                        }
+                        None => {
+                            eprintln!("Channel is closed");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn run(&mut self) {
+        if let Some(main) = self.task.take() {
+            self.handle = Some(tokio::spawn(main()));
         }
     }
 
@@ -123,8 +146,9 @@ where
 
 struct CachingProxy {
     _child: tokio::process::Child,
-    request: WatchedPipe<ReqPipe, Stdin, ChildStdin>,
-    response: WatchedPipe<RspPipe, ChildStdout, Stdout>,
+    request: WatchedPipe,
+    response: WatchedPipe,
+    _handle: JoinHandle<()>,
 }
 
 impl CachingProxy {
@@ -142,17 +166,19 @@ impl CachingProxy {
 
         let child_stdin = child.stdin.take().expect("couldn't capture stdin");
         let child_stdout = child.stdout.take().expect("couldn't capture stdout");
-        let (tx_child, rx_child): (Sender<HookReq>, Receiver<HookReq>) = mpsc::channel(32);
-        let (tx_request, rx_request): (Sender<HookRsp>, Receiver<HookRsp>) = mpsc::channel(32);
-        let (tx_response, rx_response): (Sender<HookRsp>, Receiver<HookRsp>) = mpsc::channel(32);
+        let (tx_child, rx_child): (Sender<Received>, Receiver<Received>) = mpsc::channel(32);
+        let (tx_request, rx_request): (Sender<Action>, Receiver<Action>) = mpsc::channel(32);
+        let (tx_response, rx_response): (Sender<Action>, Receiver<Action>) = mpsc::channel(32);
 
-        let request = WatchedPipe::new(ReqPipe, io::stdin(), child_stdin, tx_child.clone(), rx_request);
-        let response = WatchedPipe::new(RspPipe, child_stdout, io::stdout(), tx_child.clone(), rx_response);
+        let request = WatchedPipe::new(RequestPipe, io::stdin(), child_stdin, tx_child.clone(), rx_request);
+        let response = WatchedPipe::new(ResponsePipe, child_stdout, io::stdout(), tx_child.clone(), rx_response);
+
 
         let rv = CachingProxy {
             _child: child,
             request: request,
             response: response,
+            _handle: CachingProxy::hook_loop(rx_child, tx_request, tx_response),
         };
         // let add_next_response_to_key_info_1 = Arc::new(RwLock::new(false));
         // let add_next_response_to_key_info_2 = add_next_response_to_key_info_1.clone();
@@ -166,19 +192,48 @@ impl CachingProxy {
         Ok(rv)
     }
 
+    fn hook_loop(
+        mut incoming_rx: Receiver<Received>,
+        req_outgoing_tx: Sender<Action>,
+        rsp_outgoing_tx: Sender<Action>,
+    ) -> JoinHandle<()> {
+        let handle = tokio::spawn(async move {
+            loop {
+                select! {
+                    maybe_rsp = incoming_rx.recv() => {
+                        match maybe_rsp {
+                            Some(Received::ReqData(line)) => {
+                                eprintln!("got received: {line}");
+                                req_outgoing_tx.send(Action::SendOutput(line)).await.expect("Failed to send action");
+                            }
+                            Some(Received::RspData(line)) => {
+                                eprintln!("got rsp: {line}");
+                                rsp_outgoing_tx.send(Action::SendOutput(line)).await.expect("Failed to send action");
+                            }
+                            None => {
+                                eprintln!("Channel is closed");
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        handle
+    }
+
     pub async fn run(&mut self) {
         self.request.run();
         self.response.run();
     }
 
     pub async fn wait(&mut self) {
+        eprintln!("Waiting");
         tokio::join!(
             self.request.wait(),
-            self.response.wait());
-    }
-
-    fn is_key_info(line: &String) -> bool {
-        line.starts_with("SETKEYINFO")
+            self.response.wait(),
+        );
+        eprintln!("Done");
     }
 }
 
