@@ -1,6 +1,7 @@
 mod config;
 mod proxy;
 
-fn main() -> Result<(), String> {
-    crate::proxy::run()
+#[tokio::main]
+async fn main() -> Result<(), String> {
+    crate::proxy::run().await
 }
