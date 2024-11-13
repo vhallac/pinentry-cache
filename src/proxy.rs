@@ -92,11 +92,13 @@ impl WatchedPipe
                             break;
                         }
                         Ok (_n) => {
-                            incoming_tx.send(pipe_incoming.received(line)).await
-                                .expect("Failed to send line to incoming channel");
+                            if let Err(e) = incoming_tx.send(pipe_incoming.received(line)).await {
+                                eprintln!("Failed to send incoming data: {e}");
+                                break;
+                            }
                         }
                         Err(e) => {
-                            eprintln!("Error reading data: {}", e);
+                            eprintln!("Error reading data: {e}");
                             break;
                         }
                     }
@@ -107,11 +109,14 @@ impl WatchedPipe
                         Some(Action::Nop) => {
                         }
                         Some(Action::SendOutput(out_line)) => {
-                            let err = "Failed to send outgoing action to pipe";
-                            output.write(out_line.as_bytes()).await
-                                .expect(err);
-                            output.flush().await
-                                .expect(err);
+                            if let Err(e) = output.write(out_line.as_bytes()).await {
+                                eprintln!("Failed to send output: {e}");
+                                break;
+                            }
+                            if let Err(e) = output.flush().await {
+                                eprintln!("Failed to send output: {e}");
+                                break;
+                            }
                         }
                         None => {
                             eprintln!("Channel is closed");
@@ -125,7 +130,9 @@ impl WatchedPipe
 
     pub async fn wait(&mut self) {
         if let Some(handle) = self.handle.take() {
-            handle.await.expect("Task execution failed");
+            if let Err(e) = handle.await {
+                eprintln!("Task execution failed: {e}");
+            }
         }
     }
 }
@@ -191,19 +198,23 @@ impl CachingProxy {
             loop {
                 select! {
                     maybe_rsp = incoming_rx.recv() => {
-                        match maybe_rsp {
+                        let stat = match maybe_rsp {
                             Some(Received::ReqData(line)) => {
                                 eprintln!("got received: {line}");
-                                req_outgoing_tx.send(Action::SendOutput(line)).await.expect("Failed to send action");
+                                CachingProxy::output_line(&req_outgoing_tx, &line, "caller").await
                             }
                             Some(Received::RspData(line)) => {
                                 eprintln!("got rsp: {line}");
-                                rsp_outgoing_tx.send(Action::SendOutput(line)).await.expect("Failed to send action");
+                                CachingProxy::output_line(&rsp_outgoing_tx, &line, "child").await
                             }
                             None => {
-                                eprintln!("Channel is closed");
+                                // This will be reached on normal quit as well. Do not print an error.
                                 break;
                             }
+                        };
+                        if let Err(e) = stat {
+                            eprintln!("{e}");
+                            break;
                         }
                     }
                 }
@@ -212,18 +223,22 @@ impl CachingProxy {
         handle
     }
 
+    async fn output_line(tx: &Sender<Action>, line: &String, destination: &str) -> io::Result<()> {
+        tx.send(Action::SendOutput(line.to_string())).await
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to send action to {destination}: {e}")))
+    }
+
     pub async fn wait(&mut self) {
-        eprintln!("Waiting");
         tokio::join!(
             self.request.wait(),
             self.response.wait(),
         );
-        eprintln!("Done");
     }
 }
 
 pub async fn run() -> Result<(), String>{
-    let mut proxy = CachingProxy::new().await.expect("Failed to run");
+    let mut proxy = CachingProxy::new().await
+        .map_err(|e| { format!("**ERROR: {e}") })?;
     proxy.wait().await;
     Ok(())
 }
