@@ -1,5 +1,3 @@
-use std::future::Future;
-use std::pin::Pin;
 use std::process::Stdio;
 use tokio::io::{self, BufReader, AsyncRead, BufWriter, AsyncWrite, AsyncBufReadExt, AsyncWriteExt};
 use tokio::sync::mpsc::{self, Sender, Receiver};
@@ -38,7 +36,6 @@ impl PipeIncoming for ResponsePipe {
 
 struct WatchedPipe
 {
-    task: Option<Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -56,26 +53,21 @@ impl WatchedPipe
         I: AsyncRead + Unpin + Send + 'static,
         O: AsyncWrite + Unpin + Send + 'static,
     {
-        let task = {
-            // Move values into the closure
-            let reader = BufReader::new(input);   // Wrap input with BufReader
-            let writer = BufWriter::new(output); // Wrap output with BufWriter
+        let reader = BufReader::new(input);   // Wrap input with BufReader
+        let writer = BufWriter::new(output); // Wrap output with BufWriter
 
-            Box::new(move || {
-                let future = WatchedPipe::main_loop(
-                    reader,
-                    writer,
-                    incoming_tx,
-                    outgoing_rx,
-                    pipe_incoming,
-                );
-                Box::pin(future) as Pin<Box<dyn Future<Output = ()> + Send>>
-            })
-        };
+        let handle = tokio::spawn(async move {
+            WatchedPipe::main_loop(
+                reader,
+                writer,
+                incoming_tx,
+                outgoing_rx,
+                pipe_incoming,
+            ).await;
+        });
 
         Self {
-            task: Some(task),
-            handle: None,
+            handle: Some(handle),
         }
     }
 
@@ -128,12 +120,6 @@ impl WatchedPipe
                     }
                 }
             }
-        }
-    }
-
-    pub fn run(&mut self) {
-        if let Some(main) = self.task.take() {
-            self.handle = Some(tokio::spawn(main()));
         }
     }
 
@@ -222,11 +208,6 @@ impl CachingProxy {
         handle
     }
 
-    pub async fn run(&mut self) {
-        self.request.run();
-        self.response.run();
-    }
-
     pub async fn wait(&mut self) {
         eprintln!("Waiting");
         tokio::join!(
@@ -239,7 +220,6 @@ impl CachingProxy {
 
 pub async fn run() -> Result<(), String>{
     let mut proxy = CachingProxy::new().await.expect("Failed to run");
-    proxy.run().await;
     proxy.wait().await;
     Ok(())
 }
