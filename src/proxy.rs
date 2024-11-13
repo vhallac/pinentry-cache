@@ -148,10 +148,14 @@ impl CachingProxy {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
-            .expect("failed to start pinentry {executable}");
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to start pinentry '{}': {}", executable, e)))?;
 
-        let child_stdin = child.stdin.take().expect("couldn't capture stdin");
-        let child_stdout = child.stdout.take().expect("couldn't capture stdout");
+        let child_stdin = child.stdin.take().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::BrokenPipe, "Child process stdin is unavailable")
+        })?;
+        let child_stdout = child.stdout.take().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::BrokenPipe, "Child process stdout is unavailable")
+        })?;
         let (tx_child, rx_child): (Sender<Received>, Receiver<Received>) = mpsc::channel(32);
         let (tx_request, rx_request): (Sender<Action>, Receiver<Action>) = mpsc::channel(32);
         let (tx_response, rx_response): (Sender<Action>, Receiver<Action>) = mpsc::channel(32);
