@@ -1,140 +1,15 @@
 use std::process::Stdio;
-use tokio::io::{self, BufReader, AsyncRead, BufWriter, AsyncWrite, AsyncBufReadExt, AsyncWriteExt};
+use tokio::io;
 use tokio::sync::mpsc::{self, Sender, Receiver};
 use tokio::process::Command;
 use tokio::select;
 use tokio::task::JoinHandle;
+use crate::pipe::*;
 
-enum Received {
-    ReqData(String),
-    RspData(String),
-}
-
-enum Action {
-    SendOutput(String),
-    Nop,
-}
-
-struct RequestPipe;
-struct ResponsePipe;
-
-trait PipeIncoming {
-    fn received(&self, line: String) -> Received;
-}
-
-impl PipeIncoming for RequestPipe {
-    fn received(&self, line: String) -> Received {
-        Received::ReqData(line)
-    }
-}
-
-impl PipeIncoming for ResponsePipe {
-    fn received(&self, line: String) -> Received {
-        Received::RspData(line)
-    }
-}
-
-struct WatchedPipe
-{
-    handle: Option<JoinHandle<()>>,
-}
-
-impl WatchedPipe
-{
-    pub fn new<G, I, O>(
-        pipe_incoming: G,
-        input: I,
-        output: O,
-        incoming_tx: Sender<Received>,
-        outgoing_rx: Receiver<Action>
-    ) -> Self
-    where
-        G: PipeIncoming + Send + 'static,
-        I: AsyncRead + Unpin + Send + 'static,
-        O: AsyncWrite + Unpin + Send + 'static,
-    {
-        let reader = BufReader::new(input);   // Wrap input with BufReader
-        let writer = BufWriter::new(output); // Wrap output with BufWriter
-
-        let handle = tokio::spawn(async move {
-            WatchedPipe::main_loop(
-                reader,
-                writer,
-                incoming_tx,
-                outgoing_rx,
-                pipe_incoming,
-            ).await;
-        });
-
-        Self {
-            handle: Some(handle),
-        }
-    }
-
-    async fn main_loop<G, I, O>(
-        mut input: BufReader<I>,
-        mut output: BufWriter<O>,
-        incoming_tx: Sender<Received>,
-        mut outgoing_rx: Receiver<Action>,
-        pipe_incoming: G,
-    )
-    where
-        G: PipeIncoming + 'static,
-        I: AsyncRead + Unpin + Send + 'static,
-        O: AsyncWrite + Unpin + Send + 'static,
-    {
-        loop {
-            let mut line = String::new();
-            select! {
-                len_or_err = input.read_line(&mut line) => {
-                    match len_or_err {
-                        Ok(0) => {
-                            break;
-                        }
-                        Ok (_n) => {
-                            if let Err(e) = incoming_tx.send(pipe_incoming.received(line)).await {
-                                eprintln!("Failed to send incoming data: {e}");
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            eprintln!("Error reading data: {e}");
-                            break;
-                        }
-                    }
-                }
-
-                maybe_rsp = outgoing_rx.recv() => {
-                    match maybe_rsp {
-                        Some(Action::Nop) => {
-                        }
-                        Some(Action::SendOutput(out_line)) => {
-                            if let Err(e) = output.write(out_line.as_bytes()).await {
-                                eprintln!("Failed to send output: {e}");
-                                break;
-                            }
-                            if let Err(e) = output.flush().await {
-                                eprintln!("Failed to send output: {e}");
-                                break;
-                            }
-                        }
-                        None => {
-                            eprintln!("Channel is closed");
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    pub async fn wait(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            if let Err(e) = handle.await {
-                eprintln!("Task execution failed: {e}");
-            }
-        }
-    }
+enum ProxyAction<'a> {
+    StoreKeyInfo(&'a str),
+    CacheOrProvidePin(&'a str),
+    Nothing,
 }
 
 struct CachingProxy {
@@ -145,6 +20,7 @@ struct CachingProxy {
 }
 
 impl CachingProxy {
+
     pub async fn new() -> io::Result<Self> {
         let executable = crate::config::get_pinentry_program();
 
@@ -194,6 +70,7 @@ impl CachingProxy {
         req_outgoing_tx: Sender<Action>,
         rsp_outgoing_tx: Sender<Action>,
     ) -> JoinHandle<()> {
+        let mut key_info: Option<String> = None;
         let handle = tokio::spawn(async move {
             loop {
                 select! {
@@ -201,7 +78,18 @@ impl CachingProxy {
                         let stat = match maybe_rsp {
                             Some(Received::ReqData(line)) => {
                                 eprintln!("got received: {line}");
-                                CachingProxy::output_line(&req_outgoing_tx, &line, "caller").await
+                                let suppress_output: bool = match Self::process_request(&line) {
+                                    ProxyAction::StoreKeyInfo(info) => {
+                                        key_info = Some(info.to_string());
+                                        false
+                                    }
+                                    _ => false
+                                };
+                                if !suppress_output {
+                                    CachingProxy::output_line(&req_outgoing_tx, &line, "caller").await
+                                } else {
+                                    Ok(())
+                                }
                             }
                             Some(Received::RspData(line)) => {
                                 eprintln!("got rsp: {line}");
@@ -221,6 +109,17 @@ impl CachingProxy {
             }
         });
         handle
+    }
+
+    fn process_request(line: &String) -> ProxyAction {
+        let (command, param) = line.split_once(' ').unwrap_or((line, ""));
+
+        match command.to_lowercase().as_str() {
+            "setkeyinfo" => {
+                ProxyAction::StoreKeyInfo(param)
+            }
+            _ => ProxyAction::Nothing
+        }
     }
 
     async fn output_line(tx: &Sender<Action>, line: &String, destination: &str) -> io::Result<()> {
