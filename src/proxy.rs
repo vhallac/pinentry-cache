@@ -51,16 +51,8 @@ impl CachingProxy {
             _child: child,
             request: request,
             response: response,
-            _handle: CachingProxy::hook_loop(rx_child, tx_request, tx_response),
+            _handle: Self::hook_loop(rx_child, tx_request, tx_response),
         };
-        // let add_next_response_to_key_info_1 = Arc::new(RwLock::new(false));
-        // let add_next_response_to_key_info_2 = add_next_response_to_key_info_1.clone();
-        // let add_next_response_to_key_info_3 = add_next_response_to_key_info_1.clone();
-
-        // rv.request.on(move |line| CachingProxy::is_key_info(line), move |_line| { eprintln!("{}", _line); *add_next_response_to_key_info_1.write().unwrap() = true});
-
-        // rv.response.on(move |_line| *add_next_response_to_key_info_2.read().unwrap(), move |line| { eprintln!("{line}"); *add_next_response_to_key_info_3.write().unwrap() = false; } );
-
 
         Ok(rv)
     }
@@ -77,7 +69,6 @@ impl CachingProxy {
                     maybe_rsp = incoming_rx.recv() => {
                         let stat = match maybe_rsp {
                             Some(Received::ReqData(line)) => {
-                                eprintln!("got received: {line}");
                                 let suppress_output: bool = match Self::process_request(&line) {
                                     ProxyAction::StoreKeyInfo(info) => {
                                         key_info = Some(info.to_string());
@@ -86,14 +77,13 @@ impl CachingProxy {
                                     _ => false
                                 };
                                 if !suppress_output {
-                                    CachingProxy::output_line(&req_outgoing_tx, &line, "caller").await
+                                    Self::output_line(&req_outgoing_tx, &line, "caller").await
                                 } else {
                                     Ok(())
                                 }
                             }
                             Some(Received::RspData(line)) => {
-                                eprintln!("got rsp: {line}");
-                                CachingProxy::output_line(&rsp_outgoing_tx, &line, "child").await
+                                Self::output_line(&rsp_outgoing_tx, &line, "child").await
                             }
                             None => {
                                 // This will be reached on normal quit as well. Do not print an error.

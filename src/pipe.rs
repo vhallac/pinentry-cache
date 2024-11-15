@@ -10,13 +10,12 @@ pub enum Received {
 
 pub enum Action {
     SendOutput(String),
-    Nop,
 }
 
 pub struct RequestPipe;
 pub struct ResponsePipe;
 
-trait PipeIncoming {
+pub trait PipeIncoming {
     fn received(&self, line: String) -> Received;
 }
 
@@ -104,8 +103,6 @@ impl WatchedPipe
 
                 maybe_rsp = outgoing_rx.recv() => {
                     match maybe_rsp {
-                        Some(Action::Nop) => {
-                        }
                         Some(Action::SendOutput(out_line)) => {
                             if let Err(e) = output.write(out_line.as_bytes()).await {
                                 eprintln!("Failed to send output: {e}");
