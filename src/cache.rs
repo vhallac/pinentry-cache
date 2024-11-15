@@ -1,6 +1,8 @@
+use json::*;
 use std::env;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::path::{Path, PathBuf};
-use tokio::io::Result;
+use tokio::io::{self, Result};
 use tokio::fs;
 
 pub async fn is_pin_cached(key_info: &str) -> bool {
@@ -15,13 +17,29 @@ pub async fn is_pin_cached(key_info: &str) -> bool {
 
 pub async fn cache_pin(key_info: &str, pin: &str) -> Result<()> {
     let key_cache_file = cache_file_path(key_info);
-    fs::write(key_cache_file.as_path(), pin.as_bytes()).await
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let expire_at = now + Duration::from_secs(60*60);
+    let data = object!{
+        expire_at: expire_at.as_secs(),
+        pin: pin
+    };
+    fs::write(key_cache_file.as_path(), data.dump().as_bytes()).await
 }
 
-pub async fn read_cached_pin(key_info: &str) -> Result<String> {
+pub async fn read_cached_pin(key_info: &str) -> io::Result<String> {
     let key_cache_file = cache_file_path(key_info);
-    let pin = fs::read_to_string(key_cache_file.as_path()).await?;
-    Ok(pin.trim().to_string())
+    let pin_data_json = fs::read_to_string(key_cache_file.as_path()).await?;
+    let pin_data = json::parse(&pin_data_json)
+        .map_err(|e| {io::Error::new(io::ErrorKind::InvalidData, format!("Failed to parse cached data: {e}"))})?;
+    if let Some(expiry_timestamp) = pin_data["expire_at"].as_u64() {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        if expiry_timestamp >= now {
+            if let Some(pin) = pin_data["pin"].as_str() {
+                return Ok(pin.trim().to_string());
+            }
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::Other, "cached pin invalid or expired"))
 }
 
 pub fn cache_file_path(file_name: &str) -> PathBuf {
