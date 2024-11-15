@@ -5,10 +5,12 @@ use tokio::process::Command;
 use tokio::select;
 use tokio::task::JoinHandle;
 use crate::pipe::*;
+use crate::cache::*;
 
 enum ProxyAction<'a> {
     StoreKeyInfo(&'a str),
-    CacheOrProvidePin(&'a str),
+    MaybeReturnCachedPin,
+    AdditionalData(&'a str),
     Nothing,
 }
 
@@ -62,7 +64,8 @@ impl CachingProxy {
         req_outgoing_tx: Sender<Action>,
         rsp_outgoing_tx: Sender<Action>,
     ) -> JoinHandle<()> {
-        let mut key_info: Option<String> = None;
+        let mut maybe_key_info: Option<String> = None;
+        let mut cache_next_data_as_pin: bool = false;
         let handle = tokio::spawn(async move {
             loop {
                 select! {
@@ -71,8 +74,21 @@ impl CachingProxy {
                             Some(Received::ReqData(line)) => {
                                 let suppress_output: bool = match Self::process_request(&line) {
                                     ProxyAction::StoreKeyInfo(info) => {
-                                        key_info = Some(info.to_string());
+                                        maybe_key_info = Some(info.to_string());
                                         false
+                                    }
+                                    ProxyAction::MaybeReturnCachedPin => {
+                                        cache_next_data_as_pin = true;
+                                        let mut skip = false;
+                                        if let Some(cached_key) = Self::maybe_get_cached_pin(&maybe_key_info).await {
+
+                                            let key_response = format!("D {cached_key}\nOK\n");
+                                            if let Ok(_v) = Self::output_line(&rsp_outgoing_tx, &key_response, "caller").await {
+                                                cache_next_data_as_pin = false;
+                                                skip = true;
+                                            }
+                                        }
+                                        skip
                                     }
                                     _ => false
                                 };
@@ -83,6 +99,16 @@ impl CachingProxy {
                                 }
                             }
                             Some(Received::RspData(line)) => {
+                                if let ProxyAction::AdditionalData(data) = Self::process_response(&line) {
+                                    if cache_next_data_as_pin {
+                                        cache_next_data_as_pin = false;
+                                        if let Some(ref key_info) = maybe_key_info {
+                                            if let Err(e) = cache_pin(key_info.as_str(), &data).await {
+                                                eprintln!("Failed to cache pin: {e}");
+                                            }
+                                        }
+                                    }
+                                }
                                 Self::output_line(&rsp_outgoing_tx, &line, "child").await
                             }
                             None => {
@@ -103,12 +129,34 @@ impl CachingProxy {
 
     fn process_request(line: &String) -> ProxyAction {
         let (command, param) = line.split_once(' ').unwrap_or((line, ""));
-
         match command.to_lowercase().as_str() {
-            "setkeyinfo" => {
-                ProxyAction::StoreKeyInfo(param)
-            }
+            "setkeyinfo" => ProxyAction::StoreKeyInfo(param),
+            "getpin" => ProxyAction::MaybeReturnCachedPin,
             _ => ProxyAction::Nothing
+        }
+    }
+
+    fn process_response(line: &String) -> ProxyAction {
+        let (command, param) = line.split_once(' ').unwrap_or((line, ""));
+        match command.to_lowercase().as_str() {
+            "d" => ProxyAction::AdditionalData(param),
+            _ => ProxyAction::Nothing
+        }
+    }
+
+
+    async fn maybe_get_cached_pin(maybe_key_info: &Option<String>) -> Option<String> {
+        match maybe_key_info {
+            Some(key_info) if is_pin_cached(key_info).await => {
+                match read_cached_pin(key_info.as_str()).await {
+                    Ok(pin) => Some(pin),
+                    Err(e) => {
+                        eprintln!("Failed to read cached pin: {e}");
+                        None
+                    }
+                }
+            }
+            _ => None
         }
     }
 
