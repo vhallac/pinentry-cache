@@ -89,7 +89,7 @@ impl WatchedPipe
                             break;
                         }
                         Ok (_n) => {
-                            if let Err(e) = incoming_tx.send(pipe_incoming.received(line)).await {
+                            if let Err(e) = incoming_tx.send(pipe_incoming.received(line.trim().to_string())).await {
                                 eprintln!("Failed to send incoming data: {e}");
                                 break;
                             }

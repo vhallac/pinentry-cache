@@ -113,7 +113,8 @@ impl CachingProxy {
     }
 
     async fn output_line(tx: &Sender<Action>, line: &String, destination: &str) -> io::Result<()> {
-        tx.send(Action::SendOutput(line.to_string())).await
+        let output = format!("{line}\n");
+        tx.send(Action::SendOutput(output)).await
             .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to send action to {destination}: {e}")))
     }
 
