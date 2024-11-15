@@ -39,6 +39,10 @@ pub async fn read_cached_pin(key_info: &str) -> io::Result<String> {
             }
         }
     }
+    // Failed for some reason. Let's try and delete the file. We'll ignore errors silently.
+    if let Err(e) = fs::remove_file(key_cache_file.as_path()).await {
+        eprintln!("Failed to delete unusable cache file: {e}");
+    }
     Err(io::Error::new(io::ErrorKind::Other, "cached pin invalid or expired"))
 }
 
