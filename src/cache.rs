@@ -1,9 +1,33 @@
+use aes_gcm::{Aes256Gcm, Key, Nonce, KeyInit};
+use aes_gcm::aead::Aead;
+use base64::prelude::*;
+use bincode;
+use hmac::Hmac;
 use json::*;
 use std::env;
+use pbkdf2::pbkdf2;
+use rand::RngCore;
+use sha2::Sha256;
+use serde::{Serialize, Deserialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::path::{Path, PathBuf};
 use tokio::io::{self, Result};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::fs;
+
+const PASSWORD: &str = "the-password";
+
+const SALT_LEN: usize = 16;
+const AES_KEY_LEN: usize = 32; // Fixed for AES-256
+const AES_GCM_NONCE_LEN: usize = 12; // Fixed for AES GCM
+const PBKDF2_ITERATIONS: u32 = 100_000;
+
+#[derive(Serialize,Deserialize)]
+struct EncryptedPin {
+    pub pin: Vec<u8>,
+    pub salt: [u8; SALT_LEN],
+    pub nonce: [u8; AES_GCM_NONCE_LEN]
+}
 
 pub async fn is_pin_cached(key_info: &str) -> bool {
     let key_cache_file = cache_file_path(key_info);
@@ -23,14 +47,45 @@ pub async fn cache_pin(key_info: &str, pin: &str) -> Result<()> {
         expire_at: expire_at.as_secs(),
         pin: pin
     };
-    fs::write(key_cache_file.as_path(), data.dump().as_bytes()).await
+    match encrypt_pin_data(&PASSWORD, &data.dump()) {
+        Ok(enc_data) => save_encrypted_pin(&enc_data, key_cache_file.as_path()).await,
+        Err(e) => Err(e)
+    }
+}
+
+async fn save_encrypted_pin(data: &EncryptedPin, path: &Path) -> Result<()> {
+    let mut file = fs::File::create(path).await?;
+    let bin_data = bincode::serialize(&data)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("Failed to serialize data: {e}")))?;
+    let b64_data = BASE64_STANDARD.encode(&bin_data);
+    file.write_all(b64_data.as_bytes()).await?;
+    Ok(())
 }
 
 pub async fn read_cached_pin(key_info: &str) -> io::Result<String> {
     let key_cache_file = cache_file_path(key_info);
-    let pin_data_json = fs::read_to_string(key_cache_file.as_path()).await?;
-    let pin_data = json::parse(&pin_data_json)
-        .map_err(|e| {io::Error::new(io::ErrorKind::InvalidData, format!("Failed to parse cached data: {e}"))})?;
+    match do_read_cached_pin(key_cache_file.as_path()).await {
+        Ok(pin) => Ok(pin),
+        Err(e) => {
+            // Failed for some reason. Let's try and delete the file. We'll ignore errors silently.
+            if let Err(e_del) = fs::remove_file(&key_cache_file).await {
+                eprintln!("Failed to delete unusable cache file: {e_del}");
+            }
+            Err(e)
+        }
+    }
+}
+
+pub async fn do_read_cached_pin(key_cache_file: &Path) -> io::Result<String> {
+    let enc_pin_data = load_encrypted_pin(key_cache_file).await
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to read cached pin file: {e}")))?;
+
+    let json_pin_data = decrypt_pin(&PASSWORD, &enc_pin_data)
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to decrypt cached pin file: {e}")))?;
+
+    let pin_data = json::parse(&json_pin_data)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("Failed to parse cached data: {e}")))?;
+
     if let Some(expiry_timestamp) = pin_data["expire_at"].as_u64() {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
         if expiry_timestamp >= now {
@@ -39,11 +94,74 @@ pub async fn read_cached_pin(key_info: &str) -> io::Result<String> {
             }
         }
     }
-    // Failed for some reason. Let's try and delete the file. We'll ignore errors silently.
-    if let Err(e) = fs::remove_file(key_cache_file.as_path()).await {
-        eprintln!("Failed to delete unusable cache file: {e}");
-    }
     Err(io::Error::new(io::ErrorKind::Other, "cached pin invalid or expired"))
+}
+
+async fn load_encrypted_pin(path: &Path) -> Result<EncryptedPin> {
+    let mut file = fs::File::open(path).await?;
+
+    let mut buf = Vec::new();
+
+    file.read_to_end(&mut buf).await?;
+
+    let b64_str = String::from_utf8(buf)
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to read pin cache file: {e}")))?;
+
+    let bin_data = BASE64_STANDARD.decode(&b64_str)
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to decode pin cache file: {e}")))?;
+
+    bincode::deserialize(&bin_data)
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to deserialize pin cache file: {e}")))
+}
+
+fn encrypt_pin_data(password: &str, pin_data: &str) -> Result<EncryptedPin> {
+    // Random salt
+    let mut salt = [0u8; SALT_LEN];
+    rand::thread_rng().fill_bytes(&mut salt);
+
+    // Random nonce
+    let mut nonce_bytes = [0u8; AES_GCM_NONCE_LEN];
+    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+
+    // Derive key
+    let mut derived_key = [0u8; AES_KEY_LEN];
+    pbkdf2::<Hmac<Sha256>>(
+        password.as_bytes(),
+        &salt,
+        PBKDF2_ITERATIONS,
+        &mut derived_key,
+    ).map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to derive key to secure pin: {e}")))?;
+
+    // Encrypt it
+    let key = Key::<Aes256Gcm>::from_slice(&derived_key);
+    let cipher = Aes256Gcm::new(key);
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    cipher.encrypt(nonce, pin_data.as_bytes())
+        .map(|ciphertext| EncryptedPin {
+            pin: ciphertext,
+            salt,
+            nonce: nonce_bytes
+        })
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to encrypt pin: {e}")))
+}
+
+fn decrypt_pin<'a>(password: &'a str, encrypted_pin: &'a EncryptedPin) -> Result<String> {
+    // Derive key
+    let mut derived_key = [0u8; AES_KEY_LEN];
+    pbkdf2::<Hmac<Sha256>>(
+        password.as_bytes(),
+        &encrypted_pin.salt,
+        PBKDF2_ITERATIONS,
+        &mut derived_key,
+    ).map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to derive key to secure pin: {e}")))?;
+
+    // Encrypt pin
+    let key = Key::<Aes256Gcm>::from_slice(&derived_key);
+    let cipher = Aes256Gcm::new(key);
+    let nonce = Nonce::from_slice(&encrypted_pin.nonce);
+    cipher.decrypt(nonce, encrypted_pin.pin.as_ref())
+        .map(|plaintext| String::from_utf8(plaintext).unwrap_or_default())
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to decrypt pin: {e}")))
 }
 
 pub fn cache_file_path(file_name: &str) -> PathBuf {
