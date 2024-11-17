@@ -5,6 +5,7 @@ use bincode;
 use hmac::Hmac;
 use json::*;
 use std::env;
+use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use pbkdf2::pbkdf2;
 use rand::RngCore;
 use sha2::Sha256;
@@ -40,6 +41,7 @@ pub async fn is_pin_cached(key_info: &str) -> bool {
 }
 
 pub async fn cache_pin(key_info: &str, pin: &str) -> Result<()> {
+    maybe_create_cache_dir().await?;
     let key_cache_file = cache_file_path(key_info);
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let expire_at = now + Duration::from_secs(60*60);
@@ -51,6 +53,18 @@ pub async fn cache_pin(key_info: &str, pin: &str) -> Result<()> {
         Ok(enc_data) => save_encrypted_pin(&enc_data, key_cache_file.as_path()).await,
         Err(e) => Err(e)
     }
+}
+
+async fn maybe_create_cache_dir() -> Result<()> {
+    let path = cache_root();
+    if let Err(err) = fs::metadata(&path).await {
+        if err.kind() == io::ErrorKind::NotFound {
+            fs::create_dir_all(&path).await?;
+        } else {
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 async fn save_encrypted_pin(data: &EncryptedPin, path: &Path) -> Result<()> {
@@ -166,7 +180,7 @@ fn decrypt_pin<'a>(password: &'a str, encrypted_pin: &'a EncryptedPin) -> Result
 
 pub fn cache_file_path(file_name: &str) -> PathBuf {
     let mut rv = cache_root();
-    rv.push(file_name);
+    rv.push(utf8_percent_encode(file_name, NON_ALPHANUMERIC).to_string());
     rv
 }
 
