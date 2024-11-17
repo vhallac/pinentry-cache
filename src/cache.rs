@@ -12,11 +12,10 @@ use sha2::Sha256;
 use serde::{Serialize, Deserialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::path::{Path, PathBuf};
+use tinyfiledialogs::password_box;
 use tokio::io::{self, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::fs;
-
-const PASSWORD: &str = "the-password";
 
 const SALT_LEN: usize = 16;
 const AES_KEY_LEN: usize = 32; // Fixed for AES-256
@@ -28,6 +27,13 @@ struct EncryptedPin {
     pub pin: Vec<u8>,
     pub salt: [u8; SALT_LEN],
     pub nonce: [u8; AES_GCM_NONCE_LEN]
+}
+
+fn ask_password(key_info: &str) -> Option<String> {
+    let title = "Secret Unlock";
+    let description = format!("Please enter your secret for key info {key_info}:");
+
+    password_box(title, &description)
 }
 
 pub async fn is_pin_cached(key_info: &str) -> bool {
@@ -49,9 +55,14 @@ pub async fn cache_pin(key_info: &str, pin: &str) -> Result<()> {
         expire_at: expire_at.as_secs(),
         pin: pin
     };
-    match encrypt_pin_data(&PASSWORD, &data.dump()) {
-        Ok(enc_data) => save_encrypted_pin(&enc_data, key_cache_file.as_path()).await,
-        Err(e) => Err(e)
+
+    if let Some(password) = ask_password(key_info) {
+        return match encrypt_pin_data(&password, &data.dump()) {
+            Ok(enc_data) => save_encrypted_pin(&enc_data, key_cache_file.as_path()).await,
+            Err(e) => Err(e)
+        }
+    } else {
+        return Err(io::Error::new(io::ErrorKind::Other, "canceled"));
     }
 }
 
@@ -78,7 +89,7 @@ async fn save_encrypted_pin(data: &EncryptedPin, path: &Path) -> Result<()> {
 
 pub async fn read_cached_pin(key_info: &str) -> io::Result<String> {
     let key_cache_file = cache_file_path(key_info);
-    match do_read_cached_pin(key_cache_file.as_path()).await {
+    match do_read_cached_pin(key_info, key_cache_file.as_path()).await {
         Ok(pin) => Ok(pin),
         Err(e) => {
             // Failed for some reason. Let's try and delete the file. We'll ignore errors silently.
@@ -90,23 +101,27 @@ pub async fn read_cached_pin(key_info: &str) -> io::Result<String> {
     }
 }
 
-pub async fn do_read_cached_pin(key_cache_file: &Path) -> io::Result<String> {
+pub async fn do_read_cached_pin(key_info: &str, key_cache_file: &Path) -> io::Result<String> {
     let enc_pin_data = load_encrypted_pin(key_cache_file).await
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to read cached pin file: {e}")))?;
 
-    let json_pin_data = decrypt_pin(&PASSWORD, &enc_pin_data)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to decrypt cached pin file: {e}")))?;
+    if let Some(password) = ask_password(key_info) {
+        let json_pin_data = decrypt_pin(&password, &enc_pin_data)
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to decrypt cached pin file: {e}")))?;
 
-    let pin_data = json::parse(&json_pin_data)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("Failed to parse cached data: {e}")))?;
+        let pin_data = json::parse(&json_pin_data)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("Failed to parse cached data: {e}")))?;
 
-    if let Some(expiry_timestamp) = pin_data["expire_at"].as_u64() {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-        if expiry_timestamp >= now {
-            if let Some(pin) = pin_data["pin"].as_str() {
-                return Ok(pin.trim().to_string());
+        if let Some(expiry_timestamp) = pin_data["expire_at"].as_u64() {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+            if expiry_timestamp >= now {
+                if let Some(pin) = pin_data["pin"].as_str() {
+                    return Ok(pin.trim().to_string());
+                }
             }
         }
+    } else {
+        return Err(io::Error::new(io::ErrorKind::Other, "canceled"));
     }
     Err(io::Error::new(io::ErrorKind::Other, "cached pin invalid or expired"))
 }
