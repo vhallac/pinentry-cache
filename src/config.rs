@@ -19,9 +19,6 @@ pub fn get_pinentry_program() -> &'static String {
 
 fn read_config() -> Config {
     let config_file = config_file();
-    if let Some(cfg) = config_file.to_str() {
-        println!("cfg: {}", cfg);
-    }
     let config_str = fs::read_to_string(&config_file)
         .expect("Failed to read configuration file");
     toml::from_str(&config_str)
