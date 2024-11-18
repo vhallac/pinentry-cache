@@ -36,9 +36,8 @@ struct EncryptedPin {
     nonce: [u8; AES_GCM_NONCE_LEN]
 }
 
-fn ask_password(key_info: &str) -> Option<String> {
-    let title = "Secret Unlock";
-    let description = format!("Please enter your secret for key info {key_info}:");
+fn ask_password(title: &str, key_info: &str) -> Option<String> {
+    let description = format!("Please enter password for {key_info}:");
 
     password_box(title, &description)
 }
@@ -57,7 +56,7 @@ pub async fn cache_pin(key_info: &str, pin: &str) -> Result<()> {
     maybe_create_cache_dir().await?;
     let key_cache_file = cache_file_path(key_info);
 
-    if let Some(password) = ask_password(key_info) {
+    if let Some(password) = ask_password("Protect passphrase for cache", key_info) {
         return match encrypt_pin(&password, pin) {
             Ok(enc_data) => save_encrypted_pin(&enc_data, key_cache_file.as_path()).await,
             Err(e) => Err(e)
@@ -122,7 +121,7 @@ pub async fn do_read_cached_pin(key_info: &str, key_cache_file: &Path) -> io::Re
 
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
     if pin_info.expire_at >= now {
-        if let Some(password) = ask_password(key_info) {
+        if let Some(password) = ask_password("Decrypt cached passphrase", key_info) {
 
             let encrypted_pin = bincode::deserialize(pin_info.encrypted_pin.as_slice())
                 .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to deserialize pin cache file: {e}")))?;
