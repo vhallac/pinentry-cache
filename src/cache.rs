@@ -3,7 +3,6 @@ use aes_gcm::aead::Aead;
 use base64::prelude::*;
 use bincode;
 use hmac::Hmac;
-use json::*;
 use std::env;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use pbkdf2::pbkdf2;
@@ -21,6 +20,12 @@ const SALT_LEN: usize = 16;
 const AES_KEY_LEN: usize = 32; // Fixed for AES-256
 const AES_GCM_NONCE_LEN: usize = 12; // Fixed for AES GCM
 const PBKDF2_ITERATIONS: u32 = 100_000;
+
+#[derive(Serialize,Deserialize)]
+struct PinInfo {
+    expire_at: u64,
+    encrypted_pin: Vec<u8>
+}
 
 #[derive(Serialize,Deserialize)]
 struct EncryptedPin {
@@ -49,15 +54,9 @@ pub async fn is_pin_cached(key_info: &str) -> bool {
 pub async fn cache_pin(key_info: &str, pin: &str) -> Result<()> {
     maybe_create_cache_dir().await?;
     let key_cache_file = cache_file_path(key_info);
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    let expire_at = now + Duration::from_secs(60*60);
-    let data = object!{
-        expire_at: expire_at.as_secs(),
-        pin: pin
-    };
 
     if let Some(password) = ask_password(key_info) {
-        return match encrypt_pin_data(&password, &data.dump()) {
+        return match encrypt_pin(&password, pin) {
             Ok(enc_data) => save_encrypted_pin(&enc_data, key_cache_file.as_path()).await,
             Err(e) => Err(e)
         }
@@ -82,8 +81,20 @@ async fn save_encrypted_pin(data: &EncryptedPin, path: &Path) -> Result<()> {
     let mut file = fs::File::create(path).await?;
     let bin_data = bincode::serialize(&data)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("Failed to serialize data: {e}")))?;
-    let b64_data = BASE64_STANDARD.encode(&bin_data);
-    file.write_all(b64_data.as_bytes()).await?;
+
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let expire_at = now + Duration::from_secs(60*60);
+    let pin_info = PinInfo {
+        expire_at: expire_at.as_secs(),
+        encrypted_pin: bin_data
+    };
+
+    let bin_pin_info = bincode::serialize(&pin_info)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("Failed to serialize pin info: {e}")))?;
+    let b64_pin_info = BASE64_STANDARD.encode(&bin_pin_info);
+
+
+    file.write_all(b64_pin_info.as_bytes()).await?;
     Ok(())
 }
 
@@ -102,31 +113,29 @@ pub async fn read_cached_pin(key_info: &str) -> io::Result<String> {
 }
 
 pub async fn do_read_cached_pin(key_info: &str, key_cache_file: &Path) -> io::Result<String> {
-    let enc_pin_data = load_encrypted_pin(key_cache_file).await
+    let pin_info = load_encrypted_pin(key_cache_file).await
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to read cached pin file: {e}")))?;
 
-    if let Some(password) = ask_password(key_info) {
-        let json_pin_data = decrypt_pin(&password, &enc_pin_data)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to decrypt cached pin file: {e}")))?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    if pin_info.expire_at >= now {
+        if let Some(password) = ask_password(key_info) {
 
-        let pin_data = json::parse(&json_pin_data)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("Failed to parse cached data: {e}")))?;
+            let encrypted_pin = bincode::deserialize(pin_info.encrypted_pin.as_slice())
+                .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to deserialize pin cache file: {e}")))?;
 
-        if let Some(expiry_timestamp) = pin_data["expire_at"].as_u64() {
-            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-            if expiry_timestamp >= now {
-                if let Some(pin) = pin_data["pin"].as_str() {
-                    return Ok(pin.trim().to_string());
-                }
-            }
+            let pin = decrypt_pin(&password, &encrypted_pin)
+                .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to decrypt cached pin file: {e}")))?;
+
+            return Ok(pin.trim().to_string());
+        } else {
+            return Err(io::Error::new(io::ErrorKind::Other, "Operation cancelled"));
         }
-    } else {
-        return Err(io::Error::new(io::ErrorKind::Other, "canceled"));
     }
+
     Err(io::Error::new(io::ErrorKind::Other, "cached pin invalid or expired"))
 }
 
-async fn load_encrypted_pin(path: &Path) -> Result<EncryptedPin> {
+async fn load_encrypted_pin(path: &Path) -> Result<PinInfo> {
     let mut file = fs::File::open(path).await?;
 
     let mut buf = Vec::new();
@@ -143,7 +152,7 @@ async fn load_encrypted_pin(path: &Path) -> Result<EncryptedPin> {
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to deserialize pin cache file: {e}")))
 }
 
-fn encrypt_pin_data(password: &str, pin_data: &str) -> Result<EncryptedPin> {
+fn encrypt_pin(password: &str, pin: &str) -> Result<EncryptedPin> {
     // Random salt
     let mut salt = [0u8; SALT_LEN];
     rand::thread_rng().fill_bytes(&mut salt);
@@ -165,7 +174,7 @@ fn encrypt_pin_data(password: &str, pin_data: &str) -> Result<EncryptedPin> {
     let key = Key::<Aes256Gcm>::from_slice(&derived_key);
     let cipher = Aes256Gcm::new(key);
     let nonce = Nonce::from_slice(&nonce_bytes);
-    cipher.encrypt(nonce, pin_data.as_bytes())
+    cipher.encrypt(nonce, pin.as_bytes())
         .map(|ciphertext| EncryptedPin {
             pin: ciphertext,
             salt,
