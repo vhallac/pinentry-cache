@@ -1,0 +1,3 @@
+pinentry_program = "/usr/bin/pinentry"
+cache_duration_minutes = 60
+log_file = ~/.local/state/pinentry-cache.log
