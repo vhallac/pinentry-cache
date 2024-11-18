@@ -16,6 +16,8 @@ use tokio::io::{self, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::fs;
 
+use crate::config::get_cache_duration_minutes;
+
 const SALT_LEN: usize = 16;
 const AES_KEY_LEN: usize = 32; // Fixed for AES-256
 const AES_GCM_NONCE_LEN: usize = 12; // Fixed for AES GCM
@@ -83,7 +85,9 @@ async fn save_encrypted_pin(data: &EncryptedPin, path: &Path) -> Result<()> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("Failed to serialize data: {e}")))?;
 
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    let expire_at = now + Duration::from_secs(60*60);
+    let debug_duration = Duration::from_secs(60u64*(get_cache_duration_minutes() as u64)).as_secs();
+    eprintln!("duration is: {debug_duration}");
+    let expire_at = now + Duration::from_secs(60u64*(get_cache_duration_minutes() as u64));
     let pin_info = PinInfo {
         expire_at: expire_at.as_secs(),
         encrypted_pin: bin_data

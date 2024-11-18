@@ -22,7 +22,8 @@ use serde::Deserialize;
 
 #[derive(Deserialize)]
 struct Config {
-    pinentry_program: String
+    pinentry_program: String,
+    cache_duration_minutes: Option<usize>,
 }
 
 static CONFIG: Lazy<Config> = Lazy::new(|| {
@@ -31,6 +32,10 @@ static CONFIG: Lazy<Config> = Lazy::new(|| {
 
 pub fn get_pinentry_program() -> &'static String {
     &CONFIG.pinentry_program
+}
+
+pub fn get_cache_duration_minutes() -> usize {
+    CONFIG.cache_duration_minutes.unwrap_or(60)
 }
 
 fn read_config() -> Config {
