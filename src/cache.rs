@@ -29,9 +29,9 @@ struct PinInfo {
 
 #[derive(Serialize,Deserialize)]
 struct EncryptedPin {
-    pub pin: Vec<u8>,
-    pub salt: [u8; SALT_LEN],
-    pub nonce: [u8; AES_GCM_NONCE_LEN]
+    pin: Vec<u8>,
+    salt: [u8; SALT_LEN],
+    nonce: [u8; AES_GCM_NONCE_LEN]
 }
 
 fn ask_password(key_info: &str) -> Option<String> {
