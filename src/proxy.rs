@@ -67,7 +67,6 @@ impl CachingProxy {
         let request = WatchedPipe::new(RequestPipe, io::stdin(), child_stdin, tx_child.clone(), rx_request);
         let response = WatchedPipe::new(ResponsePipe, child_stdout, io::stdout(), tx_child.clone(), rx_response);
 
-
         let rv = CachingProxy {
             _child: child,
             request: request,
