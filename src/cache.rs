@@ -3,7 +3,7 @@ use aes_gcm::aead::Aead;
 use base64::prelude::*;
 use bincode;
 use hmac::Hmac;
-use log::{error, warn};
+use log::{error, info};
 use std::env;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use pbkdf2::pbkdf2;
@@ -45,11 +45,20 @@ fn ask_password(title: &str, key_info: &str) -> Option<String> {
 
 pub async fn is_pin_cached(key_info: &str) -> bool {
     let key_cache_file = cache_file_path(key_info);
-    if let Ok(exists) = fs::try_exists(key_cache_file.as_path()).await {
-        exists
-    } else {
-        // Don't care if it exists or not. If there is an error, then I assume file is not there
-        false
+    match fs::try_exists(key_cache_file.as_path()).await {
+        Ok(exists) => {
+            if exists {
+                info!(r#"Cache file for key "{key_info}" exists"#);
+            } else {
+                info!(r#"Cache file for key "{key_info}" does not exist"#);
+            }
+            exists
+        }
+        Err(e) => {
+            info!(r#"Failed to check if cache file for key "{key_info}" exists: {e}"#);
+            // Don't care if it exists or not. If there is an error, then I assume file is not there
+            false
+        }
     }
 }
 
@@ -58,8 +67,13 @@ pub async fn cache_pin(key_info: &str, pin: &str) -> Result<()> {
     let key_cache_file = cache_file_path(key_info);
 
     if let Some(password) = ask_password("Protect passphrase for cache", key_info) {
+        info!(r#"Caching passphrase for key "{key_info}"."#);
         return match encrypt_pin(&password, pin) {
-            Ok(enc_data) => save_encrypted_pin(&enc_data, key_cache_file.as_path()).await,
+            Ok(enc_data) => {
+                save_encrypted_pin(&enc_data, key_cache_file.as_path()).await?;
+                info!(r#"Added passphrase for key "{key_info}" to cache."#);
+                Ok(())
+            },
             Err(e) => Err(e)
         }
     } else {
@@ -92,7 +106,7 @@ async fn save_encrypted_pin(data: &EncryptedPin, path: &Path) -> Result<()> {
     };
 
     let bin_pin_info = bincode::serialize(&pin_info)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("Failed to serialize pin info: {e}")))?;
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("Failed to serialize passphrase info: {e}")))?;
     let b64_pin_info = BASE64_STANDARD.encode(&bin_pin_info);
 
 
@@ -101,12 +115,14 @@ async fn save_encrypted_pin(data: &EncryptedPin, path: &Path) -> Result<()> {
 }
 
 pub async fn read_cached_pin(key_info: &str) -> io::Result<String> {
+    info!(r#"Reading passphrase for key "{key_info}" from cache."#);
     let key_cache_file = cache_file_path(key_info);
     match do_read_cached_pin(key_info, key_cache_file.as_path()).await {
         Ok(pin) => Ok(pin),
         Err(e) => {
             // Failed for some reason. Let's try and delete the file. We'll ignore errors silently.
-            warn!("Deleting cache file for key {key_info}");
+            info!(r#"Failed to decrypt cached passphrase file for key "{key_info}": {e}"#);
+            info!("Deleting cache file");
             if let Err(e_del) = fs::remove_file(&key_cache_file).await {
                 error!("Failed to delete unusable cache file: {e_del}");
             }
@@ -115,27 +131,31 @@ pub async fn read_cached_pin(key_info: &str) -> io::Result<String> {
     }
 }
 
-pub async fn do_read_cached_pin(key_info: &str, key_cache_file: &Path) -> io::Result<String> {
+async fn do_read_cached_pin(key_info: &str, key_cache_file: &Path) -> io::Result<String> {
     let pin_info = load_encrypted_pin(key_cache_file).await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to read cached pin file: {e}")))?;
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to read cached passphrase file: {e}")))?;
 
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
     if pin_info.expire_at >= now {
         if let Some(password) = ask_password("Decrypt cached passphrase", key_info) {
 
             let encrypted_pin = bincode::deserialize(pin_info.encrypted_pin.as_slice())
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to deserialize pin cache file: {e}")))?;
+                .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to deserialize passphrase cache file: {e}")))?;
 
             let pin = decrypt_pin(&password, &encrypted_pin)
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to decrypt cached pin file: {e}")))?;
+                .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to decrypt cached passphrase file: {e}")))?;
 
+            info!(r#"Passphrase for key "{key_info}" was successfully read from cache."#);
             return Ok(pin.trim().to_string());
         } else {
+            info!(r#"Cancelled. Will not use cached passphrase for key "{key_info}"."#);
             return Err(io::Error::new(io::ErrorKind::Other, "Operation cancelled"));
         }
+    } else {
+        info!(r#"Cached passphrase for key "{key_info}" expired."#);
     }
 
-    Err(io::Error::new(io::ErrorKind::Other, "cached pin invalid or expired"))
+    Err(io::Error::new(io::ErrorKind::Other, "cached passphrase invalid or expired"))
 }
 
 async fn load_encrypted_pin(path: &Path) -> Result<PinInfo> {
@@ -146,13 +166,13 @@ async fn load_encrypted_pin(path: &Path) -> Result<PinInfo> {
     file.read_to_end(&mut buf).await?;
 
     let b64_str = String::from_utf8(buf)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to read pin cache file: {e}")))?;
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to read passphrase cache file: {e}")))?;
 
     let bin_data = BASE64_STANDARD.decode(&b64_str)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to decode pin cache file: {e}")))?;
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to decode passphrase cache file: {e}")))?;
 
     bincode::deserialize(&bin_data)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to deserialize pin cache file: {e}")))
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to deserialize passphrase cache file: {e}")))
 }
 
 fn encrypt_pin(password: &str, pin: &str) -> Result<EncryptedPin> {

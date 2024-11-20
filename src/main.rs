@@ -22,6 +22,7 @@ mod proxy;
 use chrono::Local;
 use fern::Dispatch;
 use log::LevelFilter;
+use std::path::PathBuf;
 
 use crate::config::{get_log_file, get_log_level};
 
@@ -58,11 +59,20 @@ fn setup_logger() -> Result<(), fern::InitError> {
             ))
         });
     match get_log_file() {
-        Some(file) => dispatch.chain(fern::log_file(file)?),
+        Some(file) => dispatch.chain(fern::log_file(maybe_expand_home(&file))?),
         None => dispatch.chain(std::io::stderr())
     }
         .level(log_level)
         .apply()?;
 
     Ok(())
+}
+
+fn maybe_expand_home(path: &str) -> PathBuf {
+    if path.starts_with("~") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(path.strip_prefix("~").unwrap_or(""));
+        }
+    }
+    PathBuf::from(path)
 }

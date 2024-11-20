@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-use log::error;
+use log::{error, info};
 use std::process::Stdio;
 use tokio::io;
 use tokio::sync::mpsc::{self, Sender, Receiver};
@@ -42,6 +42,7 @@ impl CachingProxy {
 
     pub async fn new() -> io::Result<Self> {
         let executable = crate::config::get_pinentry_program();
+        info!("Configured pinentry program is {executable}");
 
         let mut child = Command::new(executable)
         // TODO .args(args)
@@ -51,6 +52,7 @@ impl CachingProxy {
             .stderr(Stdio::inherit())
             .spawn()
             .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to start pinentry '{}': {}", executable, e)))?;
+        info!("Started the real pinentry successully");
 
         let child_stdin = child.stdin.take().ok_or_else(|| {
             io::Error::new(io::ErrorKind::BrokenPipe, "Child process stdin is unavailable")
