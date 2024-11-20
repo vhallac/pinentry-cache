@@ -3,6 +3,7 @@ use aes_gcm::aead::Aead;
 use base64::prelude::*;
 use bincode;
 use hmac::Hmac;
+use log::{error, warn};
 use std::env;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use pbkdf2::pbkdf2;
@@ -105,8 +106,9 @@ pub async fn read_cached_pin(key_info: &str) -> io::Result<String> {
         Ok(pin) => Ok(pin),
         Err(e) => {
             // Failed for some reason. Let's try and delete the file. We'll ignore errors silently.
+            warn!("Deleting cache file for key {key_info}");
             if let Err(e_del) = fs::remove_file(&key_cache_file).await {
-                eprintln!("Failed to delete unusable cache file: {e_del}");
+                error!("Failed to delete unusable cache file: {e_del}");
             }
             Err(e)
         }
@@ -203,7 +205,7 @@ fn decrypt_pin<'a>(password: &'a str, encrypted_pin: &'a EncryptedPin) -> Result
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to decrypt pin: {e}")))
 }
 
-pub fn cache_file_path(file_name: &str) -> PathBuf {
+fn cache_file_path(file_name: &str) -> PathBuf {
     let mut rv = cache_root();
     rv.push(utf8_percent_encode(file_name, NON_ALPHANUMERIC).to_string());
     rv

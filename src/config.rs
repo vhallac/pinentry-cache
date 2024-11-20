@@ -24,18 +24,31 @@ use serde::Deserialize;
 struct Config {
     pinentry_program: String,
     cache_duration_minutes: Option<usize>,
+    log_file: Option<String>,
+    log_level: Option<String>,
 }
 
 static CONFIG: Lazy<Config> = Lazy::new(|| {
     read_config()
 });
 
-pub fn get_pinentry_program() -> &'static String {
+pub fn get_pinentry_program() -> &'static str {
     &CONFIG.pinentry_program
 }
 
 pub fn get_cache_duration_minutes() -> usize {
     CONFIG.cache_duration_minutes.unwrap_or(60)
+}
+
+pub fn get_log_file() -> &'static Option<String> {
+    &CONFIG.log_file
+}
+
+pub fn get_log_level() -> String {
+    match CONFIG.log_level.clone() {
+        Some(level) => level,
+        _ => "error".to_string()
+    }
 }
 
 fn read_config() -> Config {

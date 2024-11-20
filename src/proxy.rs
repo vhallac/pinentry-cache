@@ -14,6 +14,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+use log::error;
 use std::process::Stdio;
 use tokio::io;
 use tokio::sync::mpsc::{self, Sender, Receiver};
@@ -120,7 +121,7 @@ impl CachingProxy {
                                         cache_next_data_as_pin = false;
                                         if let Some(ref key_info) = maybe_key_info {
                                             if let Err(e) = cache_pin(key_info.as_str(), &data).await {
-                                                eprintln!("Failed to cache pin: {e}");
+                                                error!("Failed to cache pin: {e}");
                                             }
                                         }
                                     }
@@ -133,7 +134,7 @@ impl CachingProxy {
                             }
                         };
                         if let Err(e) = stat {
-                            eprintln!("{e}");
+                            error!("Unexpected error: {e}");
                             break;
                         }
                     }
@@ -167,7 +168,7 @@ impl CachingProxy {
                 match read_cached_pin(key_info.as_str()).await {
                     Ok(pin) => Some(pin),
                     Err(e) => {
-                        eprintln!("Failed to read cached pin: {e}");
+                        error!("Failed to read cached pin: {e}");
                         None
                     }
                 }

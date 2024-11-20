@@ -15,11 +15,54 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 mod config;
-mod proxy;
 mod cache;
 mod pipe;
+mod proxy;
+
+use chrono::Local;
+use fern::Dispatch;
+use log::LevelFilter;
+
+use crate::config::{get_log_file, get_log_level};
+
 
 #[tokio::main]
 async fn main() -> Result<(), String> {
+    if let Err(e) = setup_logger() {
+        eprintln!("Failed to configure logger: {e}");
+        return Err(format!("Failed to configure logger: {e}"));
+    }
     crate::proxy::run().await
+}
+
+fn setup_logger() -> Result<(), fern::InitError> {
+    let log_level = match get_log_level().to_lowercase().as_str() {
+        "off" => LevelFilter::Off,
+        "error" => LevelFilter::Error,
+        "warn" => LevelFilter::Warn,
+        "info" => LevelFilter::Info,
+        "debug" => LevelFilter::Debug,
+        "trace" => LevelFilter::Trace,
+        _ => LevelFilter::Error
+    };
+
+    // Create the logger and configure it
+    let dispatch = Dispatch::new()
+        .format(|out, message, record| {
+            out.finish(format_args!(
+                "{}[{}][{}] {}",
+                Local::now().format("[%Y-%m-%d %H:%M:%S]"),
+                record.level(),
+                record.target(),
+                message
+            ))
+        });
+    match get_log_file() {
+        Some(file) => dispatch.chain(fern::log_file(file)?),
+        None => dispatch.chain(std::io::stderr())
+    }
+        .level(log_level)
+        .apply()?;
+
+    Ok(())
 }

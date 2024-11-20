@@ -14,6 +14,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+use log::{error,warn};
 use tokio::io::{BufReader, AsyncRead, BufWriter, AsyncWrite, AsyncBufReadExt, AsyncWriteExt};
 use tokio::sync::mpsc::{Sender, Receiver};
 use tokio::select;
@@ -106,12 +107,12 @@ impl WatchedPipe
                         }
                         Ok (_n) => {
                             if let Err(e) = incoming_tx.send(pipe_incoming.received(line.trim().to_string())).await {
-                                eprintln!("Failed to send incoming data: {e}");
+                                error!("Failed to send incoming data: {e}");
                                 break;
                             }
                         }
                         Err(e) => {
-                            eprintln!("Error reading data: {e}");
+                            error!("Error reading data: {e}");
                             break;
                         }
                     }
@@ -121,16 +122,16 @@ impl WatchedPipe
                     match maybe_rsp {
                         Some(Action::SendOutput(out_line)) => {
                             if let Err(e) = output.write(out_line.as_bytes()).await {
-                                eprintln!("Failed to send output: {e}");
+                                error!("Failed to send output: {e}");
                                 break;
                             }
                             if let Err(e) = output.flush().await {
-                                eprintln!("Failed to send output: {e}");
+                                error!("Failed to send output: {e}");
                                 break;
                             }
                         }
                         None => {
-                            eprintln!("Channel is closed");
+                            warn!("Channel is closed");
                             break;
                         }
                     }
@@ -142,7 +143,7 @@ impl WatchedPipe
     pub async fn wait(&mut self) {
         if let Some(handle) = self.handle.take() {
             if let Err(e) = handle.await {
-                eprintln!("Task execution failed: {e}");
+                error!("Task execution failed: {e}");
             }
         }
     }

@@ -79,9 +79,11 @@ The following options may be modified in `~/.config/pinentry-cache/config.toml` 
 
 * `pinentry_program`: Full path to the actual pinentry program configured for the system
 
-* **TODO** `cache_duration_minutes`: Number of minutes to cache a pass phrase after it is entered
+* `cache_duration_minutes`: Number of minutes to cache a pass phrase after it is entered
 
-* **TODO** `log_file`: Full path to the log file.
+* `log_file`: Full path to the log file. When this configuration item is missing, log outputs are directed to stderr
+
+* `log_level`: The log level to use. Levels are "off", "error", "warn", "info", "debug", and "trace" in increasing log information order. The default level is "error".
 
 ## Technical Details
 
