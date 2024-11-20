@@ -71,7 +71,7 @@ fn setup_logger() -> Result<(), fern::InitError> {
 fn maybe_expand_home(path: &str) -> PathBuf {
     if path.starts_with("~") {
         if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(path.strip_prefix("~").unwrap_or(""));
+            return PathBuf::from(home).join(path.strip_prefix("~/").unwrap_or(""));
         }
     }
     PathBuf::from(path)
