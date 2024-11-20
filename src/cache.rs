@@ -84,8 +84,6 @@ async fn save_encrypted_pin(data: &EncryptedPin, path: &Path) -> Result<()> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("Failed to serialize data: {e}")))?;
 
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    let debug_duration = Duration::from_secs(60u64*(get_cache_duration_minutes() as u64)).as_secs();
-    eprintln!("duration is: {debug_duration}");
     let expire_at = now + Duration::from_secs(60u64*(get_cache_duration_minutes() as u64));
     let pin_info = PinInfo {
         expire_at: expire_at.as_secs(),
