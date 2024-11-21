@@ -15,8 +15,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::env;
+use std::path::PathBuf;
 use once_cell::sync::Lazy;
 use serde::Deserialize;
 
@@ -60,20 +59,12 @@ fn read_config() -> Config {
 }
 
 fn config_file() -> PathBuf {
-    let mut config_file = config_root();
-    config_file.push(Path::new("pinentry-cache/config.toml"));
-    config_file
-}
+    // TODO: Use find_config_files() to get ready for layered config
+    let config_file = xdg::BaseDirectories::with_prefix("pinentry-cache")
+        .map(|c| c.find_config_file("config.toml"))
+        .expect("Failed to find configuration file");
 
-fn config_root() -> PathBuf {
-    let config_file = match env::var_os("XDG_CONFIG_HOME") {
-        Some(cfg) => PathBuf::from(cfg),
-        None => {
-            let home = env::var("HOME").expect("Cannot determine home directory");
-            Path::new(&home).join(".config")
-        }
-    };
-    config_file
+    config_file.unwrap().into()
 }
 
 #[cfg(test)]

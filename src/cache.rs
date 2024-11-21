@@ -4,7 +4,6 @@ use base64::prelude::*;
 use bincode;
 use hmac::Hmac;
 use log::{error, info};
-use std::env;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use pbkdf2::pbkdf2;
 use rand::RngCore;
@@ -63,7 +62,6 @@ pub async fn is_pin_cached(key_info: &str) -> bool {
 }
 
 pub async fn cache_pin(key_info: &str, pin: &str) -> Result<()> {
-    maybe_create_cache_dir().await?;
     let key_cache_file = cache_file_path(key_info);
 
     if let Some(password) = ask_password("Protect passphrase for cache", key_info) {
@@ -79,18 +77,6 @@ pub async fn cache_pin(key_info: &str, pin: &str) -> Result<()> {
     } else {
         return Err(io::Error::new(io::ErrorKind::Other, "canceled"));
     }
-}
-
-async fn maybe_create_cache_dir() -> Result<()> {
-    let path = cache_root();
-    if let Err(err) = fs::metadata(&path).await {
-        if err.kind() == io::ErrorKind::NotFound {
-            fs::create_dir_all(&path).await?;
-        } else {
-            return Err(err);
-        }
-    }
-    Ok(())
 }
 
 async fn save_encrypted_pin(data: &EncryptedPin, path: &Path) -> Result<()> {
@@ -226,19 +212,10 @@ fn decrypt_pin<'a>(password: &'a str, encrypted_pin: &'a EncryptedPin) -> Result
 }
 
 fn cache_file_path(file_name: &str) -> PathBuf {
-    let mut rv = cache_root();
-    rv.push(utf8_percent_encode(file_name, NON_ALPHANUMERIC).to_string());
-    rv
-}
+    let real_file_name = utf8_percent_encode(file_name, NON_ALPHANUMERIC).to_string();
+    let cache_file = xdg::BaseDirectories::with_prefix("pinentry-cache")
+        .map(|c| c.place_cache_file(real_file_name))
+        .expect("Failed to create cache directory");
 
-fn cache_root() -> PathBuf {
-    let mut config_dir = match env::var_os("XDG_CACHE_HOME") {
-        Some(cfg) => PathBuf::from(&cfg),
-        None => {
-            let home = env::var("HOME").expect("Cannot determine home directory");
-            Path::new(&home).join(".config")
-        }
-    };
-    config_dir.push("pinentry-cache");
-    config_dir
+    cache_file.unwrap().into()
 }
