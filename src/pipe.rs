@@ -27,6 +27,7 @@ pub enum Received {
 
 pub enum Action {
     SendOutput(String),
+    Stop
 }
 
 pub struct RequestPipe;
@@ -114,7 +115,7 @@ impl WatchedPipe
                 len_or_err = input.read_line(&mut line) => {
                     match len_or_err {
                         Ok(0) => {
-                            break;
+                            trace!("{}: input closed. Waiting for quit command.", pipe_incoming.kind());
                         }
                         Ok (_n) => {
                             if let Err(e) = incoming_tx.send(pipe_incoming.received(line.trim().to_string())).await {
@@ -141,6 +142,10 @@ impl WatchedPipe
                                 error!("{}: failed to send output/wait: {e}, ", pipe_incoming.kind());
                                 break;
                             }
+                        }
+                        Some(Action::Stop) => {
+                            trace!("{}: Stopping I/O pipe", pipe_incoming.kind());
+                            break;
                         }
                         None => {
                             warn!("{}: Channel is closed", pipe_incoming.kind());
