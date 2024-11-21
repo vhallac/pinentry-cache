@@ -65,7 +65,7 @@ impl CachingProxy {
         let (tx_response, rx_response): (Sender<Action>, Receiver<Action>) = mpsc::channel(32);
 
         let request = WatchedPipe::new(RequestPipe, io::stdin(), child_stdin, tx_child.clone(), rx_request);
-        let response = WatchedPipe::new(ResponsePipe, child_stdout, io::stdout(), tx_child.clone(), rx_response);
+        let response = WatchedPipe::new(ResponsePipe, child_stdout, io::stdout(), tx_child, rx_response);
 
         let rv = CachingProxy {
             _child: child,
