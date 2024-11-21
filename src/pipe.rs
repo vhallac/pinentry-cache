@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-use log::{error,warn};
+use log::{error, info, trace, warn};
 use tokio::io::{BufReader, AsyncRead, BufWriter, AsyncWrite, AsyncBufReadExt, AsyncWriteExt};
 use tokio::sync::mpsc::{Sender, Receiver};
 use tokio::select;
@@ -34,17 +34,28 @@ pub struct ResponsePipe;
 
 pub trait PipeIncoming {
     fn received(&self, line: String) -> Received;
+
+    fn kind(&self) -> &'static str;
+
 }
 
 impl PipeIncoming for RequestPipe {
     fn received(&self, line: String) -> Received {
         Received::ReqData(line)
     }
+
+    fn kind(&self) -> &'static str {
+        "request"
+    }
 }
 
 impl PipeIncoming for ResponsePipe {
     fn received(&self, line: String) -> Received {
         Received::RspData(line)
+    }
+
+    fn kind(&self) -> &'static str {
+        "response"
     }
 }
 
@@ -107,12 +118,12 @@ impl WatchedPipe
                         }
                         Ok (_n) => {
                             if let Err(e) = incoming_tx.send(pipe_incoming.received(line.trim().to_string())).await {
-                                error!("Failed to send incoming data: {e}");
+                                error!("{}: Failed to send incoming data: {e}", pipe_incoming.kind());
                                 break;
                             }
                         }
                         Err(e) => {
-                            error!("Error reading data: {e}");
+                            error!("{}: Error reading data: {e}", pipe_incoming.kind());
                             break;
                         }
                     }
@@ -121,23 +132,25 @@ impl WatchedPipe
                 maybe_rsp = outgoing_rx.recv() => {
                     match maybe_rsp {
                         Some(Action::SendOutput(out_line)) => {
+                            trace!("{}: sending output", pipe_incoming.kind());
                             if let Err(e) = output.write(out_line.as_bytes()).await {
-                                error!("Failed to send output: {e}");
+                                error!("{}: failed to send output: {e}", pipe_incoming.kind());
                                 break;
                             }
                             if let Err(e) = output.flush().await {
-                                error!("Failed to send output: {e}");
+                                error!("{}: failed to send output/wait: {e}, ", pipe_incoming.kind());
                                 break;
                             }
                         }
                         None => {
-                            warn!("Channel is closed");
+                            warn!("{}: Channel is closed", pipe_incoming.kind());
                             break;
                         }
                     }
                 }
             }
         }
+        info!("{}: done", pipe_incoming.kind());
     }
 
     pub async fn wait(&mut self) {
