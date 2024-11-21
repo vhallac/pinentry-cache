@@ -15,7 +15,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 use log::{error, info, trace, warn};
-use tokio::io::{self, BufReader, AsyncRead, BufWriter, AsyncWrite, AsyncBufReadExt, AsyncWriteExt};
+use tokio::io::{self, BufReader, AsyncRead, AsyncWrite, AsyncBufReadExt, AsyncWriteExt};
 use tokio::select;
 use tokio::sync::mpsc::{self, Sender, Receiver};
 use tokio::task::JoinHandle;
@@ -80,16 +80,13 @@ impl WatchedPipe
         I: AsyncRead + Unpin + Send + 'static,
         O: AsyncWrite + Unpin + Send + 'static,
     {
-        let reader = BufReader::new(input);   // Wrap input with BufReader
-        let writer = BufWriter::new(output); // Wrap output with BufWriter
-
         let (tx, rx): (Sender<Action>, Receiver<Action>) = mpsc::channel(32);
         let kind = pipe_incoming.kind();
 
         let handle = tokio::spawn(async move {
             WatchedPipe::main_loop(
-                reader,
-                writer,
+                BufReader::new(input),
+                output,
                 incoming_tx,
                 rx,
                 pipe_incoming,
@@ -105,7 +102,7 @@ impl WatchedPipe
 
     async fn main_loop<G, I, O>(
         mut input: BufReader<I>,
-        mut output: BufWriter<O>,
+        mut output: O,
         incoming_tx: Sender<Received>,
         mut outgoing_rx: Receiver<Action>,
         pipe_incoming: G,
@@ -142,10 +139,6 @@ impl WatchedPipe
                             trace!("{}: sending output", pipe_incoming.kind());
                             if let Err(e) = output.write(out_line.as_bytes()).await {
                                 error!("{}: failed to send output: {e}", pipe_incoming.kind());
-                                break;
-                            }
-                            if let Err(e) = output.flush().await {
-                                error!("{}: failed to send output/wait: {e}, ", pipe_incoming.kind());
                                 break;
                             }
                         }
