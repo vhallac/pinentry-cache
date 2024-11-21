@@ -28,14 +28,14 @@ enum ProxyAction<'a> {
     StoreKeyInfo(&'a str),
     MaybeReturnCachedPin,
     AdditionalData(&'a str),
+    QuitAfterResponse,
+    ResponseOk,
     Nothing,
 }
 
 struct CachingProxy {
-    _child: tokio::process::Child,
-    request: WatchedPipe,
-    response: WatchedPipe,
-    _handle: JoinHandle<()>,
+    child: tokio::process::Child,
+    _handle: Option<JoinHandle<()>>,
 }
 
 impl CachingProxy {
@@ -68,10 +68,8 @@ impl CachingProxy {
         let response = WatchedPipe::new(ResponsePipe, child_stdout, io::stdout(), tx_child, rx_response);
 
         let rv = CachingProxy {
-            _child: child,
-            request: request,
-            response: response,
-            _handle: Self::hook_loop(rx_child, tx_request, tx_response),
+            child: child,
+            _handle: Some(Self::hook_loop(rx_child, tx_request, tx_response, request, response)),
         };
 
         Ok(rv)
@@ -81,9 +79,12 @@ impl CachingProxy {
         mut incoming_rx: Receiver<Received>,
         req_outgoing_tx: Sender<Action>,
         rsp_outgoing_tx: Sender<Action>,
+        mut request: WatchedPipe,
+        mut response: WatchedPipe,
     ) -> JoinHandle<()> {
         let mut maybe_key_info: Option<String> = None;
         let mut cache_next_data_as_pin: bool = false;
+        let mut quit_after_response: bool = false;
         let handle = tokio::spawn(async move {
             loop {
                 select! {
@@ -108,6 +109,10 @@ impl CachingProxy {
                                         }
                                         skip
                                     }
+                                    ProxyAction::QuitAfterResponse => {
+                                        quit_after_response = true;
+                                        false
+                                    }
                                     _ => false
                                 };
                                 if !suppress_output {
@@ -117,15 +122,24 @@ impl CachingProxy {
                                 }
                             }
                             Some(Received::RspData(line)) => {
-                                if let ProxyAction::AdditionalData(data) = Self::process_response(&line) {
-                                    if cache_next_data_as_pin {
-                                        cache_next_data_as_pin = false;
-                                        if let Some(ref key_info) = maybe_key_info {
-                                            if let Err(e) = cache_pin(key_info.as_str(), &data).await {
-                                                error!("Failed to cache pin: {e}");
+                                match Self::process_response(&line) {
+                                    ProxyAction::AdditionalData(data) => {
+                                        if cache_next_data_as_pin {
+                                            cache_next_data_as_pin = false;
+                                            if let Some(ref key_info) = maybe_key_info {
+                                                if let Err(e) = cache_pin(key_info.as_str(), &data).await {
+                                                    error!("Failed to cache pin: {e}");
+                                                }
                                             }
                                         }
                                     }
+                                    ProxyAction::ResponseOk => {
+                                        if quit_after_response {
+                                            let _ = Self::output_line(&rsp_outgoing_tx, &line, "child").await;
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
                                 }
                                 Self::output_line(&rsp_outgoing_tx, &line, "child").await
                             }
@@ -141,6 +155,14 @@ impl CachingProxy {
                     }
                 }
             }
+            let _ = Self::stop(&req_outgoing_tx, "caller").await;
+            let _ = Self::stop(&rsp_outgoing_tx, "child").await;
+            tokio::join!(
+                request.wait(),
+                response.wait(),
+            );
+
+            info!("done");
         });
         handle
     }
@@ -150,6 +172,7 @@ impl CachingProxy {
         match command.to_lowercase().as_str() {
             "setkeyinfo" => ProxyAction::StoreKeyInfo(param),
             "getpin" => ProxyAction::MaybeReturnCachedPin,
+            "bye" => ProxyAction::QuitAfterResponse,
             _ => ProxyAction::Nothing
         }
     }
@@ -158,6 +181,7 @@ impl CachingProxy {
         let (command, param) = line.split_once(' ').unwrap_or((line, ""));
         match command.to_lowercase().as_str() {
             "d" => ProxyAction::AdditionalData(param),
+            "ok" => ProxyAction::ResponseOk,
             _ => ProxyAction::Nothing
         }
     }
@@ -184,11 +208,16 @@ impl CachingProxy {
             .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to send action to {destination}: {e}")))
     }
 
+    async fn stop(tx: &Sender<Action>, destination: &str) -> io::Result<()> {
+        tx.send(Action::Stop).await
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to stop {destination} pipe: {e}")))
+    }
+
     pub async fn wait(&mut self) {
-        tokio::join!(
-            self.request.wait(),
-            self.response.wait(),
-        );
+        let _ = self.child.wait().await;
+        if let Some(h) = self._handle.take() {
+            let _ = h.await;
+        }
     }
 }
 
