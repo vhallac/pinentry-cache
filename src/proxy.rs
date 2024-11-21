@@ -139,6 +139,10 @@ impl CachingProxy {
                                 }
                                 rv
                             }
+                            Some(Received::Stopping) => {
+                                warn!("One pipe died. Stopping proxy.");
+                                break;
+                            }
                             None => {
                                 warn!("Proxy: Channel is closed");
                                 break;

@@ -23,6 +23,7 @@ use tokio::task::JoinHandle;
 pub enum Received {
     ReqData(String),
     RspData(String),
+    Stopping
 }
 
 enum Action {
@@ -118,7 +119,9 @@ impl WatchedPipe
                 len_or_err = input.read_line(&mut line) => {
                     match len_or_err {
                         Ok(0) => {
-                            trace!("{}: input closed. Waiting for quit command.", pipe_incoming.kind());
+                            trace!("{}: input closed. Shutting down.", pipe_incoming.kind());
+                            Self::notify_stop(&incoming_tx).await;
+                            break;
                         }
                         Ok (_n) => {
                             if let Err(e) = incoming_tx.send(pipe_incoming.received(line.trim().to_string())).await {
@@ -155,6 +158,12 @@ impl WatchedPipe
             }
         }
         info!("{}: done", pipe_incoming.kind());
+    }
+
+    async fn notify_stop(tx: &Sender<Received>) {
+        if let Err(e) = tx.send(Received::Stopping).await {
+            warn!("Failed to stop proxy: {e}");
+        }
     }
 
     pub async fn output_line(&self, line: &String) -> io::Result<()> {
