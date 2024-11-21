@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-use log::{error, info};
+use log::{error, info, warn};
 use std::process::Stdio;
 use tokio::io;
 use tokio::sync::mpsc::{self, Sender, Receiver};
@@ -61,15 +61,13 @@ impl CachingProxy {
             io::Error::new(io::ErrorKind::BrokenPipe, "Child process stdout is unavailable")
         })?;
         let (tx_child, rx_child): (Sender<Received>, Receiver<Received>) = mpsc::channel(32);
-        let (tx_request, rx_request): (Sender<Action>, Receiver<Action>) = mpsc::channel(32);
-        let (tx_response, rx_response): (Sender<Action>, Receiver<Action>) = mpsc::channel(32);
 
-        let request = WatchedPipe::new(RequestPipe, io::stdin(), child_stdin, tx_child.clone(), rx_request);
-        let response = WatchedPipe::new(ResponsePipe, child_stdout, io::stdout(), tx_child, rx_response);
+        let request = WatchedPipe::new(RequestPipe, io::stdin(), child_stdin, tx_child.clone());
+        let response = WatchedPipe::new(ResponsePipe, child_stdout, io::stdout(), tx_child);
 
         let rv = CachingProxy {
             child: child,
-            _handle: Some(Self::hook_loop(rx_child, tx_request, tx_response, request, response)),
+            _handle: Some(Self::hook_loop(rx_child, request, response)),
         };
 
         Ok(rv)
@@ -77,8 +75,6 @@ impl CachingProxy {
 
     fn hook_loop(
         mut incoming_rx: Receiver<Received>,
-        req_outgoing_tx: Sender<Action>,
-        rsp_outgoing_tx: Sender<Action>,
         mut request: WatchedPipe,
         mut response: WatchedPipe,
     ) -> JoinHandle<()> {
@@ -102,7 +98,7 @@ impl CachingProxy {
                                         if let Some(cached_key) = Self::maybe_get_cached_pin(&maybe_key_info).await {
 
                                             let key_response = format!("D {cached_key}\nOK\n");
-                                            if let Ok(_v) = Self::output_line(&rsp_outgoing_tx, &key_response, "caller").await {
+                                            if let Ok(_v) = response.output_line(&key_response).await {
                                                 cache_next_data_as_pin = false;
                                                 skip = true;
                                             }
@@ -116,13 +112,13 @@ impl CachingProxy {
                                     _ => false
                                 };
                                 if !suppress_output {
-                                    Self::output_line(&req_outgoing_tx, &line, "caller").await
+                                    request.output_line(&line).await
                                 } else {
                                     Ok(())
                                 }
                             }
                             Some(Received::RspData(line)) => {
-                                match Self::process_response(&line) {
+                                let final_action = match Self::process_response(&line) {
                                     ProxyAction::AdditionalData(data) => {
                                         if cache_next_data_as_pin {
                                             cache_next_data_as_pin = false;
@@ -132,19 +128,19 @@ impl CachingProxy {
                                                 }
                                             }
                                         }
+                                        false
                                     }
-                                    ProxyAction::ResponseOk => {
-                                        if quit_after_response {
-                                            let _ = Self::output_line(&rsp_outgoing_tx, &line, "child").await;
-                                            break;
-                                        }
-                                    }
-                                    _ => {}
+                                    ProxyAction::ResponseOk => quit_after_response,
+                                    _ => false
+                                };
+                                let rv = response.output_line(&line).await;
+                                if final_action {
+                                    break;
                                 }
-                                Self::output_line(&rsp_outgoing_tx, &line, "child").await
+                                rv
                             }
                             None => {
-                                // This will be reached on normal quit as well. Do not print an error.
+                                warn!("Proxy: Channel is closed");
                                 break;
                             }
                         };
@@ -155,14 +151,14 @@ impl CachingProxy {
                     }
                 }
             }
-            let _ = Self::stop(&req_outgoing_tx, "caller").await;
-            let _ = Self::stop(&rsp_outgoing_tx, "child").await;
+            let _ = request.stop().await;
+            let _ = response.stop().await;
             tokio::join!(
                 request.wait(),
                 response.wait(),
             );
 
-            info!("done");
+            info!("Proxy: done");
         });
         handle
     }
@@ -200,17 +196,6 @@ impl CachingProxy {
             }
             _ => None
         }
-    }
-
-    async fn output_line(tx: &Sender<Action>, line: &String, destination: &str) -> io::Result<()> {
-        let output = format!("{line}\n");
-        tx.send(Action::SendOutput(output)).await
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to send action to {destination}: {e}")))
-    }
-
-    async fn stop(tx: &Sender<Action>, destination: &str) -> io::Result<()> {
-        tx.send(Action::Stop).await
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to stop {destination} pipe: {e}")))
     }
 
     pub async fn wait(&mut self) {
