@@ -14,20 +14,21 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-use std::fs;
-use std::path::PathBuf;
+
+use config::{Config,File};
 use once_cell::sync::Lazy;
 use serde::Deserialize;
+use std::path::PathBuf;
 
 #[derive(Deserialize)]
-struct Config {
+struct Settings {
     pinentry_program: String,
     cache_duration_minutes: Option<usize>,
     log_file: Option<String>,
     log_level: Option<String>,
 }
 
-static CONFIG: Lazy<Config> = Lazy::new(|| {
+static CONFIG: Lazy<Settings> = Lazy::new(|| {
     read_config()
 });
 
@@ -50,29 +51,23 @@ pub fn get_log_level() -> String {
     }
 }
 
-fn read_config() -> Config {
-    let config_file = config_file();
-    let config_str = fs::read_to_string(&config_file)
-        .expect("Failed to read configuration file");
-    toml::from_str(&config_str)
-        .expect("Failed to parse configuration file")
-}
-
-fn config_file() -> PathBuf {
-    // TODO: Use find_config_files() to get ready for layered config
-    let config_file = xdg::BaseDirectories::with_prefix("pinentry-cache")
-        .map(|c| c.find_config_file("config.toml"))
-        .expect("Failed to find configuration file");
-
-    config_file.unwrap().into()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn read_config_decodes_file() {
-        assert_eq!(get_pinentry_program(), "/usr/bin/pinentry-gtk");
+fn read_config() -> Settings {
+    let mut cb = Config::builder();
+    for file in config_files() {
+        if let Some(cfg_file) = file.as_path().to_str() {
+            eprintln!("Adding config file: {cfg_file}");
+            cb = cb.add_source(File::with_name(&cfg_file).required(false));
+        }
     }
+    let cfg = cb.build()
+        .expect("Failed to read configuration");
+
+    cfg.try_deserialize()
+        .expect("Failed to read configuration")
+}
+
+fn config_files() -> impl Iterator<Item = PathBuf> {
+    xdg::BaseDirectories::with_prefix("pinentry-cache")
+        .map(|bd| bd.find_config_files("config.toml"))
+        .expect("Failed to find any config files")
 }

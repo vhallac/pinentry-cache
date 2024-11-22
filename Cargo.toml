@@ -23,6 +23,7 @@ log = "0.4.22"
 fern = "0.7.0"
 chrono = "0.4.38"
 xdg = "2.5.2"
+config = { version = "0.14.1", default-features = false, features = ["toml"] }
 
 [profile.release]
 lto = true
