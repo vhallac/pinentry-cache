@@ -2,8 +2,8 @@
 
 Copyright © 2024, Ahmet Vedat Hallac
 
-`pinentry-cache` is a simple caching proxy for managing requests between an application (such as gpg-agent)
-and `pinentry`.
+`pinentry-cache` is a pinentry proxy which will intercept all assuan messages, and cache the password securely
+for a configurable amount of time.
 
 ---
 
