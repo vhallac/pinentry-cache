@@ -26,6 +26,7 @@ use crate::cache::*;
 
 enum ProxyAction<'a> {
     StoreKeyInfo(&'a str),
+    StoreError(&'a str),
     MaybeReturnCachedPin,
     AdditionalData(&'a str),
     QuitAfterResponse,
@@ -79,6 +80,7 @@ impl CachingProxy {
         mut response: WatchedPipe,
     ) -> JoinHandle<()> {
         let mut maybe_key_info: Option<String> = None;
+        let mut maybe_error_info: Option<String> = None;
         let mut cache_next_data_as_pin: bool = false;
         let mut quit_after_response: bool = false;
         let handle = tokio::spawn(async move {
@@ -92,7 +94,13 @@ impl CachingProxy {
                                         maybe_key_info = Some(info.to_string());
                                         false
                                     }
-                                    ProxyAction::MaybeReturnCachedPin => {
+
+                                    ProxyAction::StoreError(info) => {
+                                        maybe_error_info = Some(info.to_string());
+                                        false
+                                    }
+
+                                    ProxyAction::MaybeReturnCachedPin if maybe_error_info == None => {
                                         cache_next_data_as_pin = true;
                                         let mut skip = false;
                                         if let Some(cached_key) = Self::maybe_get_cached_pin(&maybe_key_info).await {
@@ -105,10 +113,16 @@ impl CachingProxy {
                                         }
                                         skip
                                     }
+                                    ProxyAction::MaybeReturnCachedPin => {
+                                        cache_next_data_as_pin = true;
+                                        false
+                                    }
+
                                     ProxyAction::QuitAfterResponse => {
                                         quit_after_response = true;
                                         false
                                     }
+
                                     _ => false
                                 };
                                 if !suppress_output {
@@ -171,6 +185,7 @@ impl CachingProxy {
         let (command, param) = line.split_once(' ').unwrap_or((line, ""));
         match command.to_lowercase().as_str() {
             "setkeyinfo" => ProxyAction::StoreKeyInfo(param),
+            "seterror" => ProxyAction::StoreError(param),
             "getpin" => ProxyAction::MaybeReturnCachedPin,
             "bye" => ProxyAction::QuitAfterResponse,
             _ => ProxyAction::Nothing
