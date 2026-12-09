@@ -17,6 +17,7 @@
 mod config;
 mod cache;
 mod keyring;
+mod legacy;
 mod pipe;
 mod proxy;
 
@@ -34,6 +35,10 @@ async fn main() -> Result<(), String> {
         eprintln!("Failed to configure logger: {e}");
         return Err(format!("Failed to configure logger: {e}"));
     }
+    // Issue #1 (legacy cleanup): historical versions left cache entries —
+    // possibly plaintext pins — in old XDG locations. Remove them before any
+    // cache operation runs.
+    crate::legacy::remove_legacy_cache_files();
     crate::proxy::run().await
 }
 
