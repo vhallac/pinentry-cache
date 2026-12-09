@@ -16,6 +16,7 @@
 
 mod config;
 mod cache;
+mod keyring;
 mod pipe;
 mod proxy;
 
