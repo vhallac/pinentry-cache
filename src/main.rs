@@ -16,6 +16,8 @@
 
 mod config;
 mod cache;
+mod keyring;
+mod legacy;
 mod pipe;
 mod proxy;
 
@@ -33,6 +35,17 @@ async fn main() -> Result<(), String> {
         eprintln!("Failed to configure logger: {e}");
         return Err(format!("Failed to configure logger: {e}"));
     }
+    // Issue #1 (legacy cleanup): old releases left cache entries — possibly
+    // plaintext pins — in cache locations the current layout no longer uses.
+    // Remove the legacy-named files there before any cache operation runs.
+    crate::legacy::remove_legacy_cache_files();
+    // Review R1.F5: a process killed between temp-file creation and rename
+    // leaves an orphan *.tmp.* sibling in the cache directory. Reap stale
+    // ones at startup; fresh temp files of a live writer are kept.
+    let cache_dir = xdg::BaseDirectories::with_prefix("pinentry-cache")
+        .expect("Failed to resolve cache directory")
+        .get_cache_file("");
+    crate::cache::reap_stale_temp_files(&cache_dir);
     crate::proxy::run().await
 }
 

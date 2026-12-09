@@ -24,6 +24,10 @@ fern = "0.6"
 chrono = "0.4"
 xdg = "2.5"
 config = { version = "0.13", default-features = false, features = ["toml"] }
+linux-keyutils = "0.2.6"
+
+[dev-dependencies]
+libc = "0.2"
 
 [profile.release]
 lto = true

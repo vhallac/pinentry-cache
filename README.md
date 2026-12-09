@@ -40,6 +40,8 @@ password. It is possible to clear the cache immediately and ask for the passphra
 - Caches `pinentry` passphrase for configurable time intervals
 - Caches each passpharase identified by its key information
 - The cached data is protected by strong encryption (pbkdf2 to derive key from passphrase, AES-256 to encrypt data)
+- The encryption key additionally depends on a per-login-session secret held in the kernel keyring — a stolen cache file cannot be decrypted without it
+- Cache files and directories are restricted to your own user (mode 0600 / 0700)
 - Ability to delete cache data any time
 
 ---
@@ -91,10 +93,39 @@ In-depth explanation of the inner workings of the utility.
 
 ### Caching Mechanism and Security Considerations
 
-The cached passphrases are written to files under `~/.cache/pinentry-cache`. The file names are derived from
-the `keyinfo` parameter (determined by the `SETKEYINFO` pinentry command); where all non-alphanumeric
-characters are hex encoded.
+The cached passphrases are written to files under `~/.cache/pinentry-cache`. The file names carry a `v1-`
+version prefix and are derived from the `keyinfo` parameter (determined by the `SETKEYINFO` pinentry command);
+where all non-alphanumeric characters are hex encoded. The version prefix keeps entries written by the current
+version distinguishable from those written by older releases.
 
 The passphrase in the cache file is protected using AES-256/GCM. The key is derived using PBKDF2 with 100000
-iterations. In addition, the expiry date, the nonce, and the dey derivation salt are kept in the cache file as
+iterations. In addition, the expiry date, the nonce, and the key derivation salt are kept in the cache file as
 cleartext.
+
+On top of that, the KDF salt is concatenated with a random per-login-session secret stored in the kernel
+keyring (the user-session keyring, `@u`). This secret never leaves the current login session: it is not
+written to disk, and every process started in the same login session reads the same one, while a fresh,
+unrelated secret is created at each new login. Per `keyrings(7)` the user keyring is destroyed when the
+user's last session ends, so logging out and back in (even without a reboot) yields a new secret.
+
+This gives two properties:
+
+- A stolen cache file alone is useless — decrypting it requires both the wrapping passphrase *and* the
+  live kernel keyring secret.
+- Entries written before the current login session can no longer be decrypted: the proxy detects the failure, deletes the
+  stale file, and reports a cache miss (you are simply asked for the passphrase again).
+
+All of this fails closed. If the kernel keyring is unavailable or the secret cannot be read, caching fails
+with a logged error; no un-diversified fallback path exists.
+
+File permissions are enforced as defense-in-depth rather than as the security boundary: the cache directory
+is always mode 0700 (pre-existing broader modes are tightened before writing), and cache entries are
+written atomically as fresh files with mode 0600 — an existing file with group/other permission bits set is
+replaced, never reused.
+
+On first start after upgrading, the proxy removes leftover cache files written by older releases. The files
+from older releases live in `$HOME/.config/pinentry-cache`, a cache location the current layout no longer
+uses (a plain directory that also doubles as the configuration directory). Only files whose names match the
+old naming scheme **and contain at least one percent-encoded character** (`%hh`) are removed; pure-alphanumeric
+names such as `gpg` or `backup1` are left untouched. The live configuration file, the current cache directory
+(including a non-default `XDG_CACHE_HOME`), and everything else are never touched.
