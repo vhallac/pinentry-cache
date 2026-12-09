@@ -17,6 +17,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::fs;
 
 use crate::config::get_cache_duration_minutes;
+use crate::keyring;
 
 const SALT_LEN: usize = 16;
 const AES_KEY_LEN: usize = 32; // Fixed for AES-256
@@ -64,9 +65,19 @@ pub async fn is_pin_cached(key_info: &str) -> bool {
 pub async fn cache_pin(key_info: &str, pin: &str) -> Result<()> {
     let key_cache_file = cache_file_path(key_info);
 
+    // Fail-closed rule (issue #1): no un-diversified fallback. Without the
+    // per-boot keyring secret we cannot produce a diversified KDF input.
+    let diversifier = match keyring::get_or_create_diversifier() {
+        Ok(secret) => secret,
+        Err(e) => {
+            error!("Cannot cache passphrase for key \"{key_info}\": {e}");
+            return Err(io::Error::new(io::ErrorKind::Other, e));
+        }
+    };
+
     if let Some(password) = ask_password("Protect passphrase for cache", key_info) {
         info!(r#"Caching passphrase for key "{key_info}"."#);
-        return match encrypt_pin(&password, pin) {
+        return match encrypt_pin(&password, pin, &diversifier) {
             Ok(enc_data) => {
                 save_encrypted_pin(&enc_data, key_cache_file.as_path()).await?;
                 info!(r#"Added passphrase for key "{key_info}" to cache."#);
@@ -123,12 +134,23 @@ async fn do_read_cached_pin(key_info: &str, key_cache_file: &Path) -> io::Result
 
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
     if pin_info.expire_at >= now {
+        // Fail-closed rule (issue #1): decrypting requires the per-boot
+        // keyring secret. On failure the caller deletes the stale file and
+        // reports a cache miss — story extensions 3.a/4.a.
+        let diversifier = match keyring::get_or_create_diversifier() {
+            Ok(secret) => secret,
+            Err(e) => {
+                info!("Keyring unavailable while reading cached passphrase for key \"{key_info}\": {e}");
+                return Err(io::Error::new(io::ErrorKind::Other, e));
+            }
+        };
+
         if let Some(password) = ask_password("Decrypt cached passphrase", key_info) {
 
             let encrypted_pin = bincode::deserialize(pin_info.encrypted_pin.as_slice())
                 .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to deserialize passphrase cache file: {e}")))?;
 
-            let pin = decrypt_pin(&password, &encrypted_pin)
+            let pin = decrypt_pin(&password, &encrypted_pin, &diversifier)
                 .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to decrypt cached passphrase file: {e}")))?;
 
             info!(r#"Passphrase for key "{key_info}" was successfully read from cache."#);
@@ -161,7 +183,7 @@ async fn load_encrypted_pin(path: &Path) -> Result<PinInfo> {
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to deserialize passphrase cache file: {e}")))
 }
 
-fn encrypt_pin(password: &str, pin: &str) -> Result<EncryptedPin> {
+fn encrypt_pin(password: &str, pin: &str, diversifier: &[u8]) -> Result<EncryptedPin> {
     // Random salt
     let mut salt = [0u8; SALT_LEN];
     rand::thread_rng().fill_bytes(&mut salt);
@@ -170,11 +192,13 @@ fn encrypt_pin(password: &str, pin: &str) -> Result<EncryptedPin> {
     let mut nonce_bytes = [0u8; AES_GCM_NONCE_LEN];
     rand::thread_rng().fill_bytes(&mut nonce_bytes);
 
-    // Derive key
+    // Derive key — KDF salt is the stored per-entry salt concatenated with
+    // the per-boot keyring secret (issue #1, write path step 4).
+    let kdf_salt = build_kdf_salt(&salt, diversifier);
     let mut derived_key = [0u8; AES_KEY_LEN];
     pbkdf2::<Hmac<Sha256>>(
         password.as_bytes(),
-        &salt,
+        &kdf_salt,
         PBKDF2_ITERATIONS,
         &mut derived_key,
     ).map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to derive key to secure pin: {e}")))?;
@@ -192,12 +216,14 @@ fn encrypt_pin(password: &str, pin: &str) -> Result<EncryptedPin> {
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to encrypt pin: {e}")))
 }
 
-fn decrypt_pin<'a>(password: &'a str, encrypted_pin: &'a EncryptedPin) -> Result<String> {
-    // Derive key
+fn decrypt_pin(password: &str, encrypted_pin: &EncryptedPin, diversifier: &[u8]) -> Result<String> {
+    // Derive key with the same construction as the write path:
+    // stored salt || keyring secret (issue #1, read path step 4).
+    let kdf_salt = build_kdf_salt(&encrypted_pin.salt, diversifier);
     let mut derived_key = [0u8; AES_KEY_LEN];
     pbkdf2::<Hmac<Sha256>>(
         password.as_bytes(),
-        &encrypted_pin.salt,
+        &kdf_salt,
         PBKDF2_ITERATIONS,
         &mut derived_key,
     ).map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to derive key to secure pin: {e}")))?;
@@ -211,6 +237,14 @@ fn decrypt_pin<'a>(password: &'a str, encrypted_pin: &'a EncryptedPin) -> Result
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to decrypt pin: {e}")))
 }
 
+/// KDF salt = stored per-entry salt || per-boot keyring secret.
+fn build_kdf_salt(salt: &[u8], diversifier: &[u8]) -> Vec<u8> {
+    let mut kdf_salt = Vec::with_capacity(salt.len() + diversifier.len());
+    kdf_salt.extend_from_slice(salt);
+    kdf_salt.extend_from_slice(diversifier);
+    kdf_salt
+}
+
 fn cache_file_path(file_name: &str) -> PathBuf {
     let real_file_name = utf8_percent_encode(file_name, NON_ALPHANUMERIC).to_string();
     let cache_file = xdg::BaseDirectories::with_prefix("pinentry-cache")
@@ -218,4 +252,64 @@ fn cache_file_path(file_name: &str) -> PathBuf {
         .expect("Failed to create cache directory");
 
     cache_file.unwrap().into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WRAPPING_PASSWORD: &str = "correct horse battery staple";
+    const PIN: &str = "123456";
+
+    // claim: issue1-SC-1 — the keyring secret is a required KDF input.
+    // Roundtrip: encrypt then decrypt with the same diversifier succeeds.
+    #[test]
+    fn kdf_diversified_roundtrip_with_same_secret() {
+        let diversifier = vec![0xA5u8; 32];
+        let encrypted = encrypt_pin(WRAPPING_PASSWORD, PIN, &diversifier)
+            .expect("encrypt must succeed");
+        let decrypted = decrypt_pin(WRAPPING_PASSWORD, &encrypted, &diversifier)
+            .expect("decrypt with same secret must succeed");
+        assert_eq!(decrypted, PIN);
+    }
+
+    // claim: issue1-EXT-3a — after reboot (secret gone) decryption fails and
+    // the caller deletes the stale file. Cross-secret failure: a different
+    // diversifier must NOT decrypt, even with the right wrapping password.
+    #[test]
+    fn kdf_cross_secret_failure() {
+        let secret_a = vec![0x11u8; 32];
+        let secret_b = vec![0x22u8; 32];
+        let encrypted = encrypt_pin(WRAPPING_PASSWORD, PIN, &secret_a)
+            .expect("encrypt must succeed");
+        let result = decrypt_pin(WRAPPING_PASSWORD, &encrypted, &secret_b);
+        assert!(
+            result.is_err(),
+            "decrypt with a foreign secret must fail (cross-secret rejection)"
+        );
+    }
+
+    // Wrong wrapping password still fails even when the secret matches —
+    // guards against regressions where encryption accidentally ignores inputs.
+    #[test]
+    fn kdf_wrong_password_fails() {
+        let diversifier = vec![0x7Eu8; 32];
+        let encrypted = encrypt_pin(WRAPPING_PASSWORD, PIN, &diversifier)
+            .expect("encrypt must succeed");
+        let result = decrypt_pin("wrong-password", &encrypted, &diversifier);
+        assert!(result.is_err(), "wrong wrapping password must not decrypt");
+    }
+
+    // Salt construction check: stored salt || keyring secret, in that order.
+    #[test]
+    fn kdf_salt_is_entry_salt_concat_keyring_secret() {
+        let salt = [0u8; SALT_LEN];
+        let diversifier = vec![0xABu8; DIVERSIFIER_LEN_FOR_TEST];
+        let kdf_salt = build_kdf_salt(&salt, &diversifier);
+        assert_eq!(kdf_salt.len(), SALT_LEN + DIVERSIFIER_LEN_FOR_TEST);
+        assert_eq!(&kdf_salt[..SALT_LEN], &salt[..]);
+        assert_eq!(&kdf_salt[SALT_LEN..], &diversifier[..]);
+    }
+
+    const DIVERSIFIER_LEN_FOR_TEST: usize = crate::keyring::DIVERSIFIER_LEN;
 }
