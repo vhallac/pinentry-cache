@@ -53,12 +53,19 @@ pub fn cache_file_locations() -> Vec<PathBuf> {
     dirs
 }
 
-/// True when [name] is exactly in the legacy cache-entry naming scheme:
-/// `utf8_percent_encode(keyinfo, NON_ALPHANUMERIC)` (introduced in 2ee057a),
-/// i.e. non-alphanumeric characters encoded as `%hh` (uppercase hex digits)
-/// and the rest as plain ASCII letters/digits. Whole-name match — not a
-/// substring scan — so names that merely contain a stray `%hh` sequence are
-/// not matched.
+/// True when [name] is exactly in the legacy cache-entry naming scheme AND
+/// contains at least one valid percent escape: `utf8_percent_encode(keyinfo,
+/// NON_ALPHANUMERIC)` (introduced in 2ee057a), i.e. non-alphanumeric
+/// characters encoded as `%hh` (uppercase hex digits) and the rest as plain
+/// ASCII letters/digits. Whole-name match — not a substring scan — so names
+/// that merely contain a stray `%hh` sequence are not matched.
+///
+/// The ≥1-escape requirement protects pure-alphanumerics: every alphanumeric
+/// string trivially satisfies the encoding alphabet, so without an escape a
+/// user file like `gpg` or `backup1` living in `$HOME/.config/pinentry-cache`
+/// would be swept (review R3.F1). Real legacy entries always encode at least
+/// one non-alphanumeric character of their keyinfo, so requiring one escape
+/// keeps them removable while making alnum-only names unmatchable.
 ///
 /// Live entries of the current version carry the `v1-` version prefix
 /// (`cache.rs::cache_file_path`), so they can never be confused with this
@@ -71,6 +78,7 @@ fn is_legacy_cache_name(name: &str) -> bool {
     if bytes.is_empty() {
         return false;
     }
+    let mut saw_escape = false;
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
@@ -81,6 +89,7 @@ fn is_legacy_cache_name(name: &str) -> bool {
                 if !bytes[i + 1].is_ascii_hexdigit() || !bytes[i + 2].is_ascii_hexdigit() {
                     return false;
                 }
+                saw_escape = true;
                 i += 3;
             }
             c if c.is_ascii_alphanumeric() => i += 1,
@@ -89,7 +98,7 @@ fn is_legacy_cache_name(name: &str) -> bool {
             _ => return false,
         }
     }
-    true
+    saw_escape
 }
 
 /// Startup cleanup (issue #1, "Legacy cleanup"): remove legacy-named cache
@@ -351,8 +360,9 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    // Whole-name legacy pattern: only exact legacy-scheme names match; names
-    // that merely contain a %hh sequence do not.
+    // Whole-name legacy pattern: only exact legacy-scheme names with at least
+    // one %hh escape match; names that merely contain a stray %hh sequence,
+    // or that are purely alphanumeric, do not.
     #[test]
     fn legacy_name_match_is_exact_not_substring() {
         // Exact legacy-scheme names (percent-encoded + alphanumerics).
@@ -368,6 +378,13 @@ mod tests {
         assert!(!is_legacy_cache_name("truncated%2"), "short escape");
         assert!(!is_legacy_cache_name("bad%2Gescape"), "non-hex escape");
         assert!(!is_legacy_cache_name("under_score%2Fkey"), "underscore is encoded in the legacy scheme");
+        // Pure-alphanumeric names are valid per the encoding alphabet but
+        // carry no escape → must never match (R3.F1: user files such as
+        // 'gpg' or 'backup1' could otherwise be swept from the config dir).
+        assert!(!is_legacy_cache_name("gpg"), "pure-alnum name");
+        assert!(!is_legacy_cache_name("backup1"), "pure-alnum name with digit");
+        assert!(!is_legacy_cache_name("2024"), "pure-digit name");
+        assert!(!is_legacy_cache_name("README"), "pure-alnum uppercase name");
     }
 
     #[test]

@@ -126,5 +126,6 @@ replaced, never reused.
 On first start after upgrading, the proxy removes leftover cache files written by older releases. The files
 from older releases live in `$HOME/.config/pinentry-cache`, a cache location the current layout no longer
 uses (a plain directory that also doubles as the configuration directory). Only files whose names match the
-old naming scheme are removed; the live configuration file, the current cache directory (including a
-non-default `XDG_CACHE_HOME`), and everything else are never touched.
+old naming scheme **and contain at least one percent-encoded character** (`%hh`) are removed; pure-alphanumeric
+names such as `gpg` or `backup1` are left untouched. The live configuration file, the current cache directory
+(including a non-default `XDG_CACHE_HOME`), and everything else are never touched.
