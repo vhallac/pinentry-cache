@@ -11,6 +11,7 @@ use sha2::Sha256;
 use serde::{Serialize, Deserialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::path::{Path, PathBuf};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use tinyfiledialogs::password_box;
 use tokio::io::{self, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -23,6 +24,10 @@ const SALT_LEN: usize = 16;
 const AES_KEY_LEN: usize = 32; // Fixed for AES-256
 const AES_GCM_NONCE_LEN: usize = 12; // Fixed for AES GCM
 const PBKDF2_ITERATIONS: u32 = 100_000;
+/// Cache directory mode (issue #1): owner-only access.
+const CACHE_DIR_MODE: u32 = 0o700;
+/// Cache file mode (issue #1): owner read/write only.
+const CACHE_FILE_MODE: u32 = 0o600;
 
 #[derive(Serialize,Deserialize)]
 struct PinInfo {
@@ -91,7 +96,23 @@ pub async fn cache_pin(key_info: &str, pin: &str) -> Result<()> {
 }
 
 async fn save_encrypted_pin(data: &EncryptedPin, path: &Path) -> Result<()> {
-    let mut file = fs::File::create(path).await?;
+    // Issue #1 (MSS step 5 / extensions 5.a, 5.b): before any write,
+    // ensure the cache directory exists with mode 0700 and tighten it if a
+    // pre-existing directory is broader than that.
+    ensure_cache_dir_mode(path).await?;
+
+    // Write through a fresh temp file created exclusively with mode 0600
+    // and move it into place atomically. This never reuses an old inode,
+    // so a pre-existing broad-mode entry (5.b) is replaced by a new file
+    // that can only be accessed by the owner.
+    let tmp_path = temp_write_path(path);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(CACHE_FILE_MODE)
+        .open(&tmp_path)?;
+    let mut file = fs::File::from_std(file);
+
     let bin_data = bincode::serialize(&data)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("Failed to serialize data: {e}")))?;
 
@@ -106,9 +127,51 @@ async fn save_encrypted_pin(data: &EncryptedPin, path: &Path) -> Result<()> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("Failed to serialize passphrase info: {e}")))?;
     let b64_pin_info = BASE64_STANDARD.encode(&bin_pin_info);
 
-
     file.write_all(b64_pin_info.as_bytes()).await?;
+    file.flush().await?;
+    drop(file);
+
+    match fs::rename(&tmp_path, path).await {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // Never leave a stale temp entry behind.
+            let _ = fs::remove_file(&tmp_path).await;
+            Err(e)
+        }
+    }
+}
+
+/// Ensure the cache directory containing [path] exists with mode 0700.
+/// A pre-existing directory with broader permissions is tightened to 0700
+/// before any write happens (issue #1, extension 5.a).
+async fn ensure_cache_dir_mode(path: &Path) -> io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(CACHE_DIR_MODE);
+    // create_dir_all does not apply [DirBuilder::mode] when directories
+    // already exist; chmod below covers those cases too.
+    std::fs::create_dir_all(dir)?;
+
+    let mode = fs::metadata(dir).await?.permissions().mode();
+    if mode & !CACHE_DIR_MODE != 0 {
+        info!("Tightening cache directory {:?} from {mode:o} to {CACHE_DIR_MODE:o}", dir);
+        let mut perms = fs::metadata(dir).await?.permissions();
+        perms.set_mode(CACHE_DIR_MODE);
+        fs::set_permissions(dir, perms).await?;
+    }
     Ok(())
+}
+
+/// Unique-enough sibling name for the atomic-rewrite temp file.
+fn temp_write_path(path: &Path) -> PathBuf {
+    let mut suffix = [0u8; 8];
+    rand::thread_rng().fill_bytes(&mut suffix);
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("cache-entry");
+    path.with_file_name(format!("{file_name}.tmp.{:016x}", u64::from_le_bytes(suffix)))
 }
 
 pub async fn read_cached_pin(key_info: &str) -> io::Result<String> {
@@ -312,4 +375,183 @@ mod tests {
     }
 
     const DIVERSIFIER_LEN_FOR_TEST: usize = crate::keyring::DIVERSIFIER_LEN;
+
+    // ---- issue #1 unit-005: cache permissions ----
+
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::sync::Mutex;
+
+    // save_encrypted_pin reads the process-global config singleton, which
+    // needs a parseable config file. Serialize tests that touch env vars and
+    // point XDG at a throwaway tree with a minimal valid config.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        dir: PathBuf,
+        saved: Option<(String, Option<std::ffi::OsString>)>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    fn setup_isolated_env() -> EnvGuard {
+        // Hold the env lock for the whole test: config Lazy init reads
+        // XDG vars, and env mutation is process-global.
+        let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "pinentry-cache-perms-env-{}",
+            rand::thread_rng().next_u64()
+        ));
+        let cache = dir.join("cache");
+        let config = dir.join("config");
+        std::fs::create_dir_all(&cache).expect("mkdir cache");
+        std::fs::create_dir_all(&config).expect("mkdir config");
+        std::fs::create_dir_all(config.join("pinentry-cache")).expect("mkdir config prefix");
+        std::fs::write(
+            config.join("pinentry-cache/config.toml"),
+            "pinentry_program = \"/bin/true\"\n",
+        )
+        .expect("write config");
+
+        let saved = std::env::var("XDG_CACHE_HOME").ok().map(|v| ("XDG_CACHE_HOME".to_string(), Some(std::ffi::OsString::from(v))));
+        std::env::set_var("XDG_CACHE_HOME", &cache);
+        std::env::set_var("XDG_CONFIG_HOME", &config);
+        EnvGuard { dir, saved, _lock: guard }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.saved {
+                Some((k, v)) => std::env::set_var(k, v.as_ref().unwrap()),
+                None => std::env::remove_var("XDG_CACHE_HOME"),
+            }
+            std::env::remove_var("XDG_CONFIG_HOME");
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn temp_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pinentry-cache-perms-test-{}",
+            rand::thread_rng().next_u64()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn current_mode(path: &Path) -> u32 {
+        std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o7777
+    }
+
+    async fn sample_encrypted_pin() -> EncryptedPin {
+        encrypt_pin(WRAPPING_PASSWORD, PIN, &[0x5Au8; 32]).expect("encrypt")
+    }
+
+    // claim: issue1-EXT-5a — a pre-existing cache directory broader than
+    // 0700 is tightened to 0700 before the write.
+    #[tokio::test]
+    async fn perms_existing_broad_dir_is_tightened_to_0700() {
+        let _env = setup_isolated_env();
+        let dir = temp_dir();
+        let cache_dir = dir.join("pinentry-cache");
+        fs::create_dir_all(&cache_dir).await.expect("create broad dir");
+        fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o755))
+            .await
+            .expect("chmod 755");
+
+        let entry = cache_dir.join("some-key");
+        save_encrypted_pin(&sample_encrypted_pin().await, &entry)
+            .await
+            .expect("save must succeed");
+
+        assert_eq!(
+            current_mode(&cache_dir),
+            0o700,
+            "broad cache dir must be tightened to 0700"
+        );
+        let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    // claim: issue1-SC-1 (write MSS step 5) — a newly created cache
+    // directory gets mode 0700 and the file itself mode 0600.
+    #[tokio::test]
+    async fn perms_new_dir_and_file_get_private_modes() {
+        let _env = setup_isolated_env();
+        let dir = temp_dir();
+        let cache_dir = dir.join("pinentry-cache");
+
+        let entry = cache_dir.join("some-key");
+        save_encrypted_pin(&sample_encrypted_pin().await, &entry)
+            .await
+            .expect("save must succeed");
+
+        assert_eq!(current_mode(&cache_dir), 0o700, "new cache dir must be 0700");
+        assert_eq!(current_mode(&entry), 0o600, "new cache file must be 0600");
+        let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    // claim: issue1-EXT-5b — an existing broad-mode cache file is replaced
+    // by a fresh file with mode 0600 (new inode, not the old one).
+    #[tokio::test]
+    async fn perms_broad_file_recreated_with_0600_on_fresh_inode() {
+        let _env = setup_isolated_env();
+        let dir = temp_dir();
+        let cache_dir = dir.join("pinentry-cache");
+        fs::create_dir_all(&cache_dir).await.expect("create dir");
+        fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o700))
+            .await
+            .expect("chmod dir");
+
+        let entry = cache_dir.join("some-key");
+        fs::write(&entry, b"stale-broad-content").await.expect("write stale file");
+        fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o666))
+            .await
+            .expect("chmod broad file");
+        let old_inode = inode_of(&entry);
+
+        save_encrypted_pin(&sample_encrypted_pin().await, &entry)
+            .await
+            .expect("rewrite must succeed");
+
+        assert_eq!(current_mode(&entry), 0o600, "rewritten file must be 0600");
+        assert_ne!(inode_of(&entry), old_inode, "rewrite must use a fresh inode");
+        let content = fs::read_to_string(&entry).await.expect("read back");
+        assert!(!content.contains("stale-broad-content"), "old content must be gone");
+        let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    // Atomic rewrite leaves no sibling temp debris behind.
+    #[tokio::test]
+    async fn perms_no_temp_files_left_behind() {
+        let _env = setup_isolated_env();
+        let dir = temp_dir();
+        let cache_dir = dir.join("pinentry-cache");
+        let entry = cache_dir.join("some-key");
+
+        for _i in 0..3 {
+            save_encrypted_pin(&sample_encrypted_pin().await, &entry)
+                .await
+                .expect("save must succeed");
+        }
+
+        let mut siblings: Vec<_> = {
+            let mut rd = fs::read_dir(&cache_dir).await.expect("read_dir");
+            let mut v = Vec::new();
+            while let Some(e) = rd.next_entry().await.expect("entry") {
+                v.push(e.file_name());
+            }
+            v
+        };
+        siblings.sort();
+        assert_eq!(siblings.len(), 1, "only the cache entry may remain");
+        assert_eq!(siblings[0], std::ffi::OsString::from("some-key"));
+        let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    fn inode_of(path: &Path) -> u64 {
+        std::fs::metadata(path).expect("metadata").ino()
+    }
 }
