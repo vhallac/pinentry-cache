@@ -174,6 +174,57 @@ fn temp_write_path(path: &Path) -> PathBuf {
     path.with_file_name(format!("{file_name}.tmp.{:016x}", u64::from_le_bytes(suffix)))
 }
 
+/// Review R1.F5: reap orphaned `*.tmp.*` siblings left behind when a process
+/// is killed between temp-file creation and rename. Only files older than
+/// [STALE_TEMP_AGE] are removed, so temp files of a concurrently running
+/// writer (created within the age window) are never touched. Errors are
+/// logged and do not abort startup.
+pub fn reap_stale_temp_files(cache_dir: &Path) {
+    let entries = match std::fs::read_dir(cache_dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            // Cache directory may not exist yet — nothing to reap.
+            log::debug!("Stale-temp reap: cannot read {:?}: {e}", cache_dir);
+            return;
+        }
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = match path.file_name().and_then(|n| n.to_str()) {
+            Some(n) => n,
+            None => continue,
+        };
+        if !name.contains(".tmp.") {
+            continue;
+        }
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(e) => {
+                log::warn!("Stale-temp reap: cannot stat {:?}: {e}", path.display());
+                continue;
+            }
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let age = match meta.modified() {
+            Ok(m) => now.duration_since(m).unwrap_or_default(),
+            Err(_) => continue,
+        };
+        if age >= STALE_TEMP_AGE {
+            match std::fs::remove_file(&path) {
+                Ok(()) => log::info!("Removed stale temp file {:?}", path),
+                Err(e) => log::warn!("Stale-temp reap: cannot remove {:?}: {e}", path),
+            }
+        }
+    }
+}
+
+/// A temp sibling younger than this is presumed to belong to a live writer
+/// and is never reaped (R1.F5 race-safety).
+const STALE_TEMP_AGE: Duration = Duration::from_secs(300);
+
 pub async fn read_cached_pin(key_info: &str) -> io::Result<String> {
     info!(r#"Reading passphrase for key "{key_info}" from cache."#);
     let key_cache_file = cache_file_path(key_info);
@@ -548,6 +599,59 @@ mod tests {
         assert_eq!(siblings.len(), 1, "only the cache entry may remain");
         assert_eq!(siblings[0], std::ffi::OsString::from("some-key"));
         let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    // claim: issue1-EXT-R1F5 — orphaned *.tmp.* files from a killed writer
+    // are reaped at startup; fresh temp files of a live writer survive.
+    #[tokio::test]
+    async fn stale_temp_files_are_reaped_at_startup() {
+        let _env = setup_isolated_env();
+        let dir = temp_dir();
+        let cache_dir = dir.join("pinentry-cache");
+        fs::create_dir_all(&cache_dir).await.expect("create cache dir");
+
+        // Old orphan: simulates a temp file left by a killed process.
+        let old_tmp = cache_dir.join("some-key.tmp.0000000000000001");
+        fs::write(&old_tmp, b"orphaned").await.expect("seed old tmp");
+        // Backdate it well past STALE_TEMP_AGE.
+        backdate_mtime(&old_tmp,
+            std::time::SystemTime::now() - std::time::Duration::from_secs(3600));
+
+        // Fresh orphan: within the age window — must NOT be reaped.
+        let fresh_tmp = cache_dir.join("some-key.tmp.0000000000000002");
+        fs::write(&fresh_tmp, b"live-writer-temp").await.expect("seed fresh tmp");
+
+        // A live cache entry (no .tmp. shape) — must never be reaped even
+        // though it is old; guards against over-broad sweeping.
+        let live_entry = cache_dir.join("ssh%3Akey@example");
+        fs::write(&live_entry, b"current-entry").await.expect("seed entry");
+        backdate_mtime(&live_entry,
+            std::time::SystemTime::now() - std::time::Duration::from_secs(7200));
+
+        reap_stale_temp_files(&cache_dir);
+
+        assert!(!old_tmp.exists(), "stale temp file must be reaped");
+        assert!(fresh_tmp.exists(), "fresh temp file of a live writer must survive");
+        assert!(live_entry.exists(), "live cache entry must never be reaped");
+        let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    /// Set an existing file's mtime (backdating seeds for the reap test).
+    #[cfg(target_os = "linux")]
+    fn backdate_mtime(path: &std::path::Path, when: std::time::SystemTime) {
+        use std::ffi::CString;
+        let secs = when.duration_since(std::time::UNIX_EPOCH).expect("after epoch").as_secs() as libc::time_t;
+        let times = [libc::timespec { tv_sec: secs, tv_nsec: 0 }; 2];
+        let c_path = CString::new(path.as_os_str().to_string_lossy().as_bytes()).expect("path without NUL");
+        let rc = unsafe {
+            libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0)
+        };
+        assert_eq!(rc, 0, "utimensat failed for {:?}", path);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn backdate_mtime(_path: &std::path::Path, _when: std::time::SystemTime) {
+        unreachable!("mtime backdating only implemented on linux");
     }
 
     #[cfg(target_os = "linux")]

@@ -39,6 +39,13 @@ async fn main() -> Result<(), String> {
     // possibly plaintext pins — in old XDG locations. Remove them before any
     // cache operation runs.
     crate::legacy::remove_legacy_cache_files();
+    // Review R1.F5: a process killed between temp-file creation and rename
+    // leaves an orphan *.tmp.* sibling in the cache directory. Reap stale
+    // ones at startup; fresh temp files of a live writer are kept.
+    let cache_dir = xdg::BaseDirectories::with_prefix("pinentry-cache")
+        .expect("Failed to resolve cache directory")
+        .get_cache_file("");
+    crate::cache::reap_stale_temp_files(&cache_dir);
     crate::proxy::run().await
 }
 
