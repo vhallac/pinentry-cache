@@ -1,4 +1,5 @@
-// Keyring diversifier: the KDF secret that binds a cached pin to this boot.
+// Keyring diversifier: the KDF secret that binds a cached pin to this login
+// session.
 //
 // Fail-closed rule (issue #1): there is NO un-diversified fallback. If the
 // kernel keyring is unavailable or the secret cannot be created/read, every

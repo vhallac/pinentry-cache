@@ -40,7 +40,7 @@ password. It is possible to clear the cache immediately and ask for the passphra
 - Caches `pinentry` passphrase for configurable time intervals
 - Caches each passpharase identified by its key information
 - The cached data is protected by strong encryption (pbkdf2 to derive key from passphrase, AES-256 to encrypt data)
-- The encryption key additionally depends on a per-boot secret held in the kernel keyring — a stolen cache file cannot be decrypted without it
+- The encryption key additionally depends on a per-login-session secret held in the kernel keyring — a stolen cache file cannot be decrypted without it
 - Cache files and directories are restricted to your own user (mode 0600 / 0700)
 - Ability to delete cache data any time
 
@@ -101,16 +101,17 @@ The passphrase in the cache file is protected using AES-256/GCM. The key is deri
 iterations. In addition, the expiry date, the nonce, and the key derivation salt are kept in the cache file as
 cleartext.
 
-On top of that, the KDF salt is concatenated with a random per-boot secret stored in the kernel keyring
-(the user-session keyring, `@u`). This secret never leaves the current boot: it is not written to disk,
-and every process started in the same login session reads the same one, while processes after a reboot get
-a fresh, unrelated secret.
+On top of that, the KDF salt is concatenated with a random per-login-session secret stored in the kernel
+keyring (the user-session keyring, `@u`). This secret never leaves the current login session: it is not
+written to disk, and every process started in the same login session reads the same one, while a fresh,
+unrelated secret is created at each new login. Per `keyrings(7)` the user keyring is destroyed when the
+user's last session ends, so logging out and back in (even without a reboot) yields a new secret.
 
 This gives two properties:
 
 - A stolen cache file alone is useless — decrypting it requires both the wrapping passphrase *and* the
   live kernel keyring secret.
-- Entries written before a reboot can no longer be decrypted: the proxy detects the failure, deletes the
+- Entries written before the current login session can no longer be decrypted: the proxy detects the failure, deletes the
   stale file, and reports a cache miss (you are simply asked for the passphrase again).
 
 All of this fails closed. If the kernel keyring is unavailable or the secret cannot be read, caching fails
