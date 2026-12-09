@@ -93,9 +93,10 @@ In-depth explanation of the inner workings of the utility.
 
 ### Caching Mechanism and Security Considerations
 
-The cached passphrases are written to files under `~/.cache/pinentry-cache`. The file names are derived from
-the `keyinfo` parameter (determined by the `SETKEYINFO` pinentry command); where all non-alphanumeric
-characters are hex encoded.
+The cached passphrases are written to files under `~/.cache/pinentry-cache`. The file names carry a `v1-`
+version prefix and are derived from the `keyinfo` parameter (determined by the `SETKEYINFO` pinentry command);
+where all non-alphanumeric characters are hex encoded. The version prefix keeps entries written by the current
+version distinguishable from those written by older releases.
 
 The passphrase in the cache file is protected using AES-256/GCM. The key is derived using PBKDF2 with 100000
 iterations. In addition, the expiry date, the nonce, and the key derivation salt are kept in the cache file as
@@ -122,6 +123,8 @@ is always mode 0700 (pre-existing broader modes are tightened before writing), a
 written atomically as fresh files with mode 0600 — an existing file with group/other permission bits set is
 replaced, never reused.
 
-On first start after upgrading, the proxy removes leftover files from older releases' cache locations
-(the legacy XDG cache and config directories). Only regular files are removed; the configuration directory
-itself is preserved.
+On first start after upgrading, the proxy removes leftover cache files written by older releases. The files
+from older releases live in `$HOME/.config/pinentry-cache`, a cache location the current layout no longer
+uses (a plain directory that also doubles as the configuration directory). Only files whose names match the
+old naming scheme are removed; the live configuration file, the current cache directory (including a
+non-default `XDG_CACHE_HOME`), and everything else are never touched.

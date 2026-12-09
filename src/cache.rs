@@ -359,10 +359,17 @@ fn build_kdf_salt(salt: &[u8], diversifier: &[u8]) -> Vec<u8> {
     kdf_salt
 }
 
+/// Version prefix stamped onto every cache-entry file name written by this
+/// version (review R2.F1). It keeps live entries shape-distinct from
+/// legacy-named files produced by the old percent-encoding-only scheme, so
+/// the startup sweep (legacy.rs) can never confuse the two by name alone.
+/// Bump it if the file-name encoding scheme changes again.
+const FILE_NAME_VERSION: &str = "v1-";
+
 fn cache_file_path(file_name: &str) -> PathBuf {
     let real_file_name = utf8_percent_encode(file_name, NON_ALPHANUMERIC).to_string();
     let cache_file = xdg::BaseDirectories::with_prefix("pinentry-cache")
-        .map(|c| c.place_cache_file(real_file_name))
+        .map(|c| c.place_cache_file(format!("{FILE_NAME_VERSION}{real_file_name}")))
         .expect("Failed to create cache directory");
 
     cache_file.unwrap().into()
@@ -623,7 +630,7 @@ mod tests {
 
         // A live cache entry (no .tmp. shape) — must never be reaped even
         // though it is old; guards against over-broad sweeping.
-        let live_entry = cache_dir.join("ssh%3Akey@example");
+        let live_entry = cache_dir.join("v1-ssh%3Akey%40example");
         fs::write(&live_entry, b"current-entry").await.expect("seed entry");
         backdate_mtime(&live_entry,
             std::time::SystemTime::now() - std::time::Duration::from_secs(7200));

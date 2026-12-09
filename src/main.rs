@@ -35,9 +35,9 @@ async fn main() -> Result<(), String> {
         eprintln!("Failed to configure logger: {e}");
         return Err(format!("Failed to configure logger: {e}"));
     }
-    // Issue #1 (legacy cleanup): historical versions left cache entries —
-    // possibly plaintext pins — in old XDG locations. Remove them before any
-    // cache operation runs.
+    // Issue #1 (legacy cleanup): old releases left cache entries — possibly
+    // plaintext pins — in cache locations the current layout no longer uses.
+    // Remove the legacy-named files there before any cache operation runs.
     crate::legacy::remove_legacy_cache_files();
     // Review R1.F5: a process killed between temp-file creation and rename
     // leaves an orphan *.tmp.* sibling in the cache directory. Reap stale
