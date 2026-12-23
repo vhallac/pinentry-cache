@@ -549,6 +549,7 @@ mod tests {
             0o700,
             "broad cache dir must be tightened to 0700"
         );
+        assert_eq!(current_mode(&entry), 0o600, "cache file must be 0600");
         let _ = fs::remove_dir_all(&dir).await;
     }
 
@@ -563,17 +564,20 @@ mod tests {
     #[tokio::test]
     async fn perms_new_dir_and_file_get_private_modes() {
         let _env = setup_isolated_env();
-        let dir = temp_dir();
-        let cache_dir = dir.join("pinentry-cache");
+        let _umask = UmaskGuard::new(0o022);
+        let entry = cache_file_path("some-key");
+        let cache_dir = entry.parent().expect("cache file parent");
+        assert!(
+            !cache_dir.exists(),
+            "cache dir must not exist before the first write"
+        );
 
-        let entry = cache_dir.join("some-key");
         save_encrypted_pin(&sample_encrypted_pin().await, &entry)
             .await
             .expect("save must succeed");
 
-        assert_eq!(current_mode(&cache_dir), 0o700, "new cache dir must be 0700");
+        assert_eq!(current_mode(cache_dir), 0o700, "new cache dir must be 0700");
         assert_eq!(current_mode(&entry), 0o600, "new cache file must be 0600");
-        let _ = fs::remove_dir_all(&dir).await;
     }
 
     // claim: issue1-EXT-5b — an existing broad-mode cache file is replaced
