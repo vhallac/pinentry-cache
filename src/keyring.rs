@@ -43,8 +43,10 @@ impl Drop for CacheDirLock {
 /// Per-login-session secret used as extra KDF input. Created once per login
 /// in the user-session keyring (@u) and reused for the lifetime of the
 /// session; destroyed when the last session of the user ends (logout) or on
-/// reboot. Never written to disk. Returns Err when @u or the key itself is
-/// unavailable — callers MUST fail closed, never fall back.
+/// reboot. A cache-directory flock serializes lookup, creation, and canonical
+/// read-back across cooperating processes. Never written to disk. Returns Err
+/// when @u or the key itself is unavailable — callers MUST fail closed, never
+/// fall back.
 pub fn get_or_create_diversifier() -> Result<Vec<u8>, String> {
     let cache_home = cache_dir::get_cache_home();
     cache_dir::ensure_cache_dir(&cache_home).map_err(|e| {
@@ -158,9 +160,9 @@ fn validate_diversifier(secret: &[u8]) -> Result<(), String> {
 
 fn user_keyring() -> Result<KeyRing, KeyError> {
     // The user-session keyring persists across processes within a login
-    // session but is destroyed at logout and on reboot — exactly the scope
-    // we want for a per-login-session secret. Create it if the session has
-    // none yet.
+    // session but is destroyed when the user's last session ends or on reboot
+    // — exactly the scope we want for a per-login-session secret. Create it if
+    // the session has none yet.
     KeyRing::from_special_id(KeyRingIdentifier::UserSession, true)
 }
 

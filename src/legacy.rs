@@ -262,6 +262,15 @@ mod tests {
     //   - legacy leftovers in both the fallback and default XDG cache dirs
     //   - an unrelated user file whose name merely contains a %hh sequence
     // Only the legacy-named files may be removed.
+    // claim: R4.F2/issue1-GUAR/legacy_cleanup_never_touches_live_config_current_cache_or_user_files
+    // claim text: cleanup removes old unversioned entries from the historical
+    //   config and default XDG cache directories while preserving live config,
+    //   every v1- entry, and unrelated user files.
+    // scenario: Scenario: Legacy cleanup preserves live and unrelated files
+    //   Given old entries in the fallback and default XDG cache directories
+    //   And live config, v1- entries, and an unrelated user file
+    //   When startup cleanup runs
+    //   Then only the old unversioned entries are removed
     #[test]
     fn legacy_cleanup_never_touches_live_config_current_cache_or_user_files() {
         let root = sandbox_root("live-safe");
@@ -325,6 +334,14 @@ mod tests {
     // Regression guard for R4.F2: an explicit XDG cache home is swept, but
     // only unversioned legacy names are removed. Versioned entries and
     // config.toml survive.
+    // claim: R4.F2/issue1-GUAR/legacy_cleanup_removes_old_xdg_cache_home_entries
+    // claim text: cleanup removes old unversioned entries from an explicit XDG
+    //   cache home while preserving every v1- entry and config.toml.
+    // scenario: Scenario: Explicit XDG legacy cleanup preserves live entries
+    //   Given an old entry, a v1- entry, and config.toml in an explicit XDG
+    //   cache home
+    //   When startup cleanup runs
+    //   Then only the old unversioned entry is removed
     #[test]
     fn legacy_cleanup_removes_old_xdg_cache_home_entries() {
         let root = sandbox_root("xdg-cache-home");

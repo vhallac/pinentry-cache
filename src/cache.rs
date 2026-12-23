@@ -70,7 +70,7 @@ pub async fn cache_pin(key_info: &str, pin: &str) -> Result<()> {
     let key_cache_file = cache_file_path(key_info);
 
     // Fail-closed rule (issue #1): no un-diversified fallback. Without the
-    // per-boot keyring secret we cannot produce a diversified KDF input.
+    // per-login-session keyring secret we cannot produce a diversified KDF input.
     let diversifier = match keyring::get_or_create_diversifier() {
         Ok(secret) => secret,
         Err(e) => {
@@ -225,7 +225,7 @@ async fn do_read_cached_pin(key_info: &str, key_cache_file: &Path) -> io::Result
 
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
     if pin_info.expire_at >= now {
-        // Fail-closed rule (issue #1): decrypting requires the per-boot
+        // Fail-closed rule (issue #1): decrypting requires the per-login-session
         // keyring secret. On failure the caller deletes the stale file and
         // reports a cache miss — story extensions 3.a/4.a.
         let diversifier = match keyring::get_or_create_diversifier() {
@@ -284,7 +284,7 @@ fn encrypt_pin(password: &str, pin: &str, diversifier: &[u8]) -> Result<Encrypte
     rand::thread_rng().fill_bytes(&mut nonce_bytes);
 
     // Derive key — KDF salt is the stored per-entry salt concatenated with
-    // the per-boot keyring secret (issue #1, write path step 4).
+    // the per-login-session keyring secret (issue #1, write path step 4).
     let kdf_salt = build_kdf_salt(&salt, diversifier);
     let mut derived_key = [0u8; AES_KEY_LEN];
     pbkdf2::<Hmac<Sha256>>(
@@ -328,7 +328,7 @@ fn decrypt_pin(password: &str, encrypted_pin: &EncryptedPin, diversifier: &[u8])
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to decrypt pin: {e}")))
 }
 
-/// KDF salt = stored per-entry salt || per-boot keyring secret.
+/// KDF salt = stored per-entry salt || per-login-session keyring secret.
 fn build_kdf_salt(salt: &[u8], diversifier: &[u8]) -> Vec<u8> {
     let mut kdf_salt = Vec::with_capacity(salt.len() + diversifier.len());
     kdf_salt.extend_from_slice(salt);
@@ -343,6 +343,8 @@ fn build_kdf_salt(salt: &[u8], diversifier: &[u8]) -> Vec<u8> {
 /// Bump it if the file-name encoding scheme changes again.
 const FILE_NAME_VERSION: &str = "v1-";
 
+/// Resolve a versioned cache path without creating directories. The write path
+/// creates and tightens the parent before saving.
 fn cache_file_path(file_name: &str) -> PathBuf {
     let real_file_name = utf8_percent_encode(file_name, NON_ALPHANUMERIC).to_string();
     cache_dir::get_cache_file(format!("{FILE_NAME_VERSION}{real_file_name}"))
@@ -367,9 +369,10 @@ mod tests {
         assert_eq!(decrypted, PIN);
     }
 
-    // claim: issue1-EXT-3a — after reboot (secret gone) decryption fails and
-    // the caller deletes the stale file. Cross-secret failure: a different
-    // diversifier must NOT decrypt, even with the right wrapping password.
+    // claim: issue1-EXT-3a — after a login-session change the diversifier is
+    // gone or different, decryption fails and the caller deletes the stale file.
+    // Cross-secret failure: a different diversifier must NOT decrypt, even with
+    // the right wrapping password.
     #[test]
     fn kdf_cross_secret_failure() {
         let secret_a = vec![0x11u8; 32];
@@ -502,7 +505,8 @@ mod tests {
     //   Given the XDG cache home has no pinentry-cache directory
     //   And the process umask is 022
     //   When a cache lookup is performed
-    //   Then no cache directory or entry is created, or any created directory is 0700
+    //   Then no cache directory or entry is created
+    //   Or any created directory has mode 0700
     #[tokio::test]
     async fn perms_lookup_only_does_not_create_broad_cache_dir() {
         let _env = setup_isolated_env();
@@ -520,6 +524,11 @@ mod tests {
 
     // claim: issue1-EXT-5a — a pre-existing cache directory broader than
     // 0700 is tightened to 0700 before the write.
+    // scenario: Scenario: Existing broad cache directory is tightened before write
+    //   Given the cache directory has mode 0755
+    //   When a cache entry is saved
+    //   Then the cache directory has mode 0700
+    //   And the cache file has mode 0600
     #[tokio::test]
     async fn perms_existing_broad_dir_is_tightened_to_0700() {
         let _env = setup_isolated_env();
@@ -545,6 +554,12 @@ mod tests {
 
     // claim: issue1-SC-1 (write MSS step 5) — a newly created cache
     // directory gets mode 0700 and the file itself mode 0600.
+    // scenario: Scenario: First cache write creates private directories and file
+    //   Given the XDG cache home has no pinentry-cache directory
+    //   And the process umask is 022
+    //   When a cache entry is saved
+    //   Then the cache directory has mode 0700
+    //   And the cache file has mode 0600
     #[tokio::test]
     async fn perms_new_dir_and_file_get_private_modes() {
         let _env = setup_isolated_env();

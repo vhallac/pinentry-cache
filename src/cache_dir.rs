@@ -20,7 +20,7 @@ pub fn get_cache_file<P: AsRef<Path>>(path: P) -> PathBuf {
 }
 
 /// Create [dir] recursively with owner-only permissions and tighten an
-/// existing directory before a cache write.
+/// existing directory before a cache write or keyring diversifier creation.
 pub fn ensure_cache_dir(dir: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true).mode(CACHE_DIR_MODE);

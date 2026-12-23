@@ -105,7 +105,7 @@ cleartext.
 On top of that, the KDF salt is concatenated with a random per-login-session secret stored in the kernel
 keyring (the user-session keyring, `@u`). This secret never leaves the current login session: it is not
 written to disk, and every process started in the same login session reads the same one, while a fresh,
-unrelated secret is created at each new login. Per `keyrings(7)` the user keyring is destroyed when the
+unrelated secret is created at each new login. Per `keyrings(7)` the user-session keyring is destroyed when the
 user's last session ends, so logging out and back in (even without a reboot) yields a new secret.
 
 This gives two properties:
@@ -119,13 +119,14 @@ All of this fails closed. If the kernel keyring is unavailable or the secret can
 with a logged error; no un-diversified fallback path exists.
 
 File permissions are enforced as defense-in-depth rather than as the security boundary: the cache directory
-is always mode 0700 (pre-existing broader modes are tightened before writing), and cache entries are
+is created with mode 0700, and pre-existing broader modes are tightened before writing. Cache entries are
 written atomically as fresh files with mode 0600 — an existing file with group/other permission bits set is
 replaced, never reused.
 
-On first start after upgrading, the proxy removes leftover cache files written by older releases. The files
-from older releases live in `$HOME/.config/pinentry-cache`, a cache location the current layout no longer
-uses (a plain directory that also doubles as the configuration directory). Only files whose names match the
-old naming scheme **and contain at least one percent-encoded character** (`%hh`) are removed; pure-alphanumeric
-names such as `gpg` or `backup1` are left untouched. The live configuration file, the current cache directory
-(including a non-default `XDG_CACHE_HOME`), and everything else are never touched.
+On startup, the proxy removes leftover unversioned cache files written by older releases from
+`$HOME/.config/pinentry-cache` and the XDG cache home (`~/.cache/pinentry-cache` by default, or
+`$XDG_CACHE_HOME/pinentry-cache` when explicitly set). The config-directory location also holds the live
+configuration. Only regular files matching the whole-name legacy pattern **and containing at least one valid
+percent escape** (`%hh`) are removed; pure-alphanumeric names such as `gpg` or `backup1` and other
+non-matching names are left untouched. Directories are not removed or recursed into. The live
+`config.toml` and every current `v1-` entry survive, including versioned entries in the fallback directory.
