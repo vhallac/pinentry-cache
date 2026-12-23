@@ -47,7 +47,10 @@ where
     };
 
     match lookup(&ring) {
-        Ok(secret) => return Ok(with_provenance(secret)),
+        Ok(secret) => {
+            validate_diversifier(&secret)?;
+            return Ok(secret);
+        }
         Err(KeyError::KeyDoesNotExist) => {} // create below
         Err(e) => {
             // Lookup failed for a reason other than "not found" → fail
@@ -61,6 +64,7 @@ where
 
     let mut secret = vec![0u8; DIVERSIFIER_LEN];
     rand::thread_rng().fill_bytes(&mut secret);
+    validate_diversifier(&secret)?;
 
     ring.add_key(DIVERSIFIER_DESCRIPTION, &secret)
         .map_err(|e| {
@@ -69,23 +73,23 @@ where
             )
         })?;
 
-    Ok(with_provenance(secret))
+    let stored = read_existing_key(&ring).map_err(|e| {
+        format!(
+            "Failed to read back keyring diversifier \"{DIVERSIFIER_DESCRIPTION}\": {e}"
+        )
+    })?;
+    validate_diversifier(&stored)?;
+    Ok(stored)
 }
 
-/// Byte prepended to every diversifier obtained through the real keyring
-/// path (create or read). It proves provenance in tests: a secret that did
-/// not come from the kernel keyring cannot carry it, which catches injected
-/// bogus-success lookups (the exact mutant R1.F3 described: returning
-/// Ok(garbage) instead of failing closed).
-#[cfg(test)]
-const KEYRING_PROVENANCE: u8 = 0xA7;
-
-#[cfg(test)]
-fn with_provenance(mut secret: Vec<u8>) -> Vec<u8> {
-    if secret.first() != Some(&KEYRING_PROVENANCE) {
-        secret.insert(0, KEYRING_PROVENANCE);
+fn validate_diversifier(secret: &[u8]) -> Result<(), String> {
+    if secret.len() != DIVERSIFIER_LEN {
+        return Err(format!(
+            "Keyring diversifier must be exactly {DIVERSIFIER_LEN} bytes, got {}",
+            secret.len()
+        ));
     }
-    secret
+    Ok(())
 }
 
 fn user_keyring() -> Result<KeyRing, KeyError> {
@@ -134,38 +138,60 @@ mod tests {
         );
     }
 
-    // Anchor 2: injected lookup that "succeeds" with bogus data on an
-    // accessible ring → every secret produced through the core path must
-    // carry the keyring provenance byte; a secret without it demonstrably
-    // did not come from the kernel keyring. Kills the silent-fallback
-    // mutant (Ok(garbage) instead of Err/fail-closed handling).
+    // claim: issue1-SC-1/3/keyring_diversifier_lookup_returns_exact_secret
+    // claim text: a valid stored keyring diversifier is returned unchanged as exactly 32 bytes.
+    // scenario: Scenario: Valid stored diversifier is returned unchanged
+    //   Given the user-session keyring is accessible
+    //   When lookup returns a 32-byte diversifier
+    //   Then the exact stored diversifier is returned
     #[test]
-    fn keyring_diversifier_bogus_lookup_is_provenance_marked() {
-        let garbage = vec![0x00u8; DIVERSIFIER_LEN];
-        let result = get_or_create_diversifier_with(fake_user_keyring, move |_| Ok(garbage.clone()));
-        match result {
-            Ok(secret) => assert_eq!(
-                secret[0], KEYRING_PROVENANCE,
-                "secret from the lookup path must be provenance-marked"
-            ),
-            Err(_) => panic!("accessible ring + successful lookup must not fail closed"),
+    fn keyring_diversifier_lookup_returns_exact_secret() {
+        let stored = vec![0x00u8; DIVERSIFIER_LEN];
+        let expected = stored.clone();
+        let result = get_or_create_diversifier_with(
+            || Ok(fake_user_keyring().expect("test session ring must be usable")),
+            move |_| Ok(stored.clone()),
+        );
+        assert_eq!(
+            result.expect("accessible ring + successful lookup must succeed"),
+            expected
+        );
+    }
+
+    // claim: issue1-EXT-3a/E3a/keyring_diversifier_rejects_invalid_lookup_lengths
+    // claim text: a keyring read that returns a payload other than exactly 32 bytes fails closed.
+    // scenario: Scenario: Invalid stored diversifier length fails closed
+    //   Given the user-session keyring is accessible
+    //   When lookup returns a 31-byte or 33-byte diversifier
+    //   Then the diversifier lookup returns Err
+    #[test]
+    fn keyring_diversifier_rejects_invalid_lookup_lengths() {
+        for len in [DIVERSIFIER_LEN - 1, DIVERSIFIER_LEN + 1] {
+            let result = get_or_create_diversifier_with(
+                || Ok(fake_user_keyring().expect("test session ring must be usable")),
+                move |_| Ok(vec![0u8; len]),
+            );
+            let error = result.expect_err("invalid stored length must fail closed");
+            assert!(
+                error.contains("exactly 32 bytes"),
+                "unexpected error for {len}-byte payload: {error}"
+            );
         }
     }
 
-    // Anchor 3: the production read path stamps provenance too — when the
-    // keyring really holds the diversifier (created by anchor 2's run),
-    // get_or_create_diversifier returns a marked secret of the full size.
+    // claim: issue1-SC-1/3/keyring_diversifier_read_path_returns_exact_secret
+    // claim text: the production read path returns the exact stored 32-byte diversifier.
+    // scenario: Scenario: Production read path returns exact secret
+    //   Given the test session keyring contains a diversifier
+    //   When the diversifier is read through the production path
+    //   Then the exact stored 32-byte value is returned
     #[test]
-    fn keyring_diversifier_read_path_carries_provenance() {
-        // Ensure a diversifier exists in the test ring first (anchor 2 ran
-        // against the same session ring via fake_user_keyring).
+    fn keyring_diversifier_read_path_returns_exact_secret() {
+        // Ensure a diversifier exists in the test ring first.
         let _ = get_or_create_diversifier_with(fake_user_keyring, |ring| read_existing_key(ring));
         let result = get_or_create_diversifier_with(fake_user_keyring, |ring| read_existing_key(ring));
         match result {
-            Ok(secret) => {
-                assert_eq!(secret[0], KEYRING_PROVENANCE);
-                assert_eq!(secret.len(), DIVERSIFIER_LEN + 1);
-            }
+            Ok(secret) => assert_eq!(secret.len(), DIVERSIFIER_LEN),
             Err(msg) => panic!("test session ring must be usable: {msg}"),
         }
     }
@@ -192,8 +218,8 @@ mod tests {
         match get_or_create_diversifier() {
             Ok(secret) => assert_eq!(
                 secret.len(),
-                DIVERSIFIER_LEN + 1,
-                "diversifier must be {DIVERSIFIER_LEN} bytes plus provenance marker"
+                DIVERSIFIER_LEN,
+                "diversifier must be exactly {DIVERSIFIER_LEN} bytes"
             ),
             Err(msg) => {
                 println!("keyring unavailable, failed closed as designed: {msg}");
