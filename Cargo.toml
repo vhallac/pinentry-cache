@@ -8,7 +8,6 @@ edition = "2021"
 [dependencies]
 once_cell = "1.20.2"
 serde = { version = "1.0", features = ["derive"] }
-toml = { version = "0.8", features = ["parse"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "io-util", "process", "macros", "io-std", "fs"] }
 base64 = "0.22"
 pbkdf2 = "0.12"
