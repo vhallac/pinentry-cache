@@ -16,6 +16,7 @@
 
 mod config;
 mod cache;
+mod cache_dir;
 mod keyring;
 mod legacy;
 mod pipe;
@@ -42,9 +43,7 @@ async fn main() -> Result<(), String> {
     // Review R1.F5: a process killed between temp-file creation and rename
     // leaves an orphan *.tmp.* sibling in the cache directory. Reap stale
     // ones at startup; fresh temp files of a live writer are kept.
-    let cache_dir = xdg::BaseDirectories::with_prefix("pinentry-cache")
-        .expect("Failed to resolve cache directory")
-        .get_cache_file("");
+    let cache_dir = crate::cache_dir::get_cache_home();
     crate::cache::reap_stale_temp_files(&cache_dir);
     crate::proxy::run().await
 }

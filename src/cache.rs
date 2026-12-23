@@ -11,12 +11,13 @@ use sha2::Sha256;
 use serde::{Serialize, Deserialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::path::{Path, PathBuf};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use tinyfiledialogs::password_box;
 use tokio::io::{self, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::fs;
 
+use crate::cache_dir;
 use crate::config::get_cache_duration_minutes;
 use crate::keyring;
 
@@ -24,8 +25,6 @@ const SALT_LEN: usize = 16;
 const AES_KEY_LEN: usize = 32; // Fixed for AES-256
 const AES_GCM_NONCE_LEN: usize = 12; // Fixed for AES GCM
 const PBKDF2_ITERATIONS: u32 = 100_000;
-/// Cache directory mode (issue #1): owner-only access.
-const CACHE_DIR_MODE: u32 = 0o700;
 /// Cache file mode (issue #1): owner read/write only.
 const CACHE_FILE_MODE: u32 = 0o600;
 
@@ -99,7 +98,7 @@ async fn save_encrypted_pin(data: &EncryptedPin, path: &Path) -> Result<()> {
     // Issue #1 (MSS step 5 / extensions 5.a, 5.b): before any write,
     // ensure the cache directory exists with mode 0700 and tighten it if a
     // pre-existing directory is broader than that.
-    ensure_cache_dir_mode(path).await?;
+    cache_dir::ensure_cache_dir(path.parent().unwrap_or_else(|| Path::new(".")))?;
 
     // Write through a fresh temp file created exclusively with mode 0600
     // and move it into place atomically. This never reuses an old inode,
@@ -139,28 +138,6 @@ async fn save_encrypted_pin(data: &EncryptedPin, path: &Path) -> Result<()> {
             Err(e)
         }
     }
-}
-
-/// Ensure the cache directory containing [path] exists with mode 0700.
-/// A pre-existing directory with broader permissions is tightened to 0700
-/// before any write happens (issue #1, extension 5.a).
-async fn ensure_cache_dir_mode(path: &Path) -> io::Result<()> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-
-    let mut builder = std::fs::DirBuilder::new();
-    builder.mode(CACHE_DIR_MODE);
-    // create_dir_all does not apply [DirBuilder::mode] when directories
-    // already exist; chmod below covers those cases too.
-    std::fs::create_dir_all(dir)?;
-
-    let mode = fs::metadata(dir).await?.permissions().mode();
-    if mode & !CACHE_DIR_MODE != 0 {
-        info!("Tightening cache directory {:?} from {mode:o} to {CACHE_DIR_MODE:o}", dir);
-        let mut perms = fs::metadata(dir).await?.permissions();
-        perms.set_mode(CACHE_DIR_MODE);
-        fs::set_permissions(dir, perms).await?;
-    }
-    Ok(())
 }
 
 /// Unique-enough sibling name for the atomic-rewrite temp file.
@@ -368,11 +345,7 @@ const FILE_NAME_VERSION: &str = "v1-";
 
 fn cache_file_path(file_name: &str) -> PathBuf {
     let real_file_name = utf8_percent_encode(file_name, NON_ALPHANUMERIC).to_string();
-    let cache_file = xdg::BaseDirectories::with_prefix("pinentry-cache")
-        .map(|c| c.place_cache_file(format!("{FILE_NAME_VERSION}{real_file_name}")))
-        .expect("Failed to create cache directory");
-
-    cache_file.unwrap().into()
+    cache_dir::get_cache_file(format!("{FILE_NAME_VERSION}{real_file_name}"))
 }
 
 #[cfg(test)]
@@ -486,6 +459,22 @@ mod tests {
         }
     }
 
+    struct UmaskGuard(libc::mode_t);
+
+    impl UmaskGuard {
+        fn new(mask: libc::mode_t) -> Self {
+            Self(unsafe { libc::umask(mask) })
+        }
+    }
+
+    impl Drop for UmaskGuard {
+        fn drop(&mut self) {
+            unsafe {
+                libc::umask(self.0);
+            }
+        }
+    }
+
     fn temp_dir() -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "pinentry-cache-perms-test-{}",
@@ -505,6 +494,28 @@ mod tests {
 
     async fn sample_encrypted_pin() -> EncryptedPin {
         encrypt_pin(WRAPPING_PASSWORD, PIN, &[0x5Au8; 32]).expect("encrypt")
+    }
+
+    // claim: R4.F4/perms_lookup_only_does_not_create_broad_cache_dir
+    // claim text: lookup-only cache access does not create a broad cache directory.
+    // scenario: Scenario: Lookup-only access under a permissive umask
+    //   Given the XDG cache home has no pinentry-cache directory
+    //   And the process umask is 022
+    //   When a cache lookup is performed
+    //   Then no cache directory or entry is created, or any created directory is 0700
+    #[tokio::test]
+    async fn perms_lookup_only_does_not_create_broad_cache_dir() {
+        let _env = setup_isolated_env();
+        let _umask = UmaskGuard::new(0o022);
+
+        assert!(!is_pin_cached("some-key").await);
+        let path = cache_file_path("some-key");
+        let cache_dir = path.parent().expect("cache file parent");
+        assert!(
+            !cache_dir.exists() || current_mode(cache_dir) == 0o700,
+            "lookup must leave no directory or an owner-only 0700 directory"
+        );
+        assert!(!path.exists(), "lookup must not create a cache entry");
     }
 
     // claim: issue1-EXT-5a — a pre-existing cache directory broader than
