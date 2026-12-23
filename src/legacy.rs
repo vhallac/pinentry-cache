@@ -28,28 +28,21 @@ const CACHE_DIR_NAME: &str = "pinentry-cache";
 /// `$XDG_CONFIG_HOME/pinentry-cache` doubles as the config directory.
 const LIVE_CONFIG_FILE: &str = "config.toml";
 
-/// Enumerate the cache directories that are no longer part of the current
-/// layout and can therefore hold legacy-named cache files (issue #1, "Legacy
-/// cleanup").
+/// Enumerate the historical config and XDG cache directories that can hold
+/// legacy-named cache files (issue #1, "Legacy cleanup").
 ///
-/// Currently exactly one: `$HOME/.config/pinentry-cache` — the pre-xdg
-/// fallback root (`${XDG_CACHE_HOME:-$HOME/.config}`). The directory itself
-/// is not legacy and is never removed; when `XDG_CONFIG_HOME` points at
-/// `$HOME/.config` the location doubles as the live config directory, so the
-/// sweep matches legacy-named files only and never the live `config.toml`.
-///
-/// Deliberately NOT enumerated: `$XDG_CACHE_HOME/pinentry-cache` when
-/// `XDG_CACHE_HOME` is set. The xdg crate resolves exactly that variable as
-/// the cache home, so that location is the *current* cache directory of the
-/// running version — and old releases used the identical directory and the
-/// identical percent-encoded naming, making legacy and live entries
-/// indistinguishable by name there. Sweeping it would delete live cache
-/// entries; the location is therefore left untouched (review R2.F1).
+/// The historical fallback root is `$HOME/.config/pinentry-cache`. The XDG
+/// cache home is `$HOME/.cache/pinentry-cache` by default, or
+/// `$XDG_CACHE_HOME/pinentry-cache` when explicitly set. Directories
+/// themselves are never removed; only regular files accepted by the
+/// unversioned legacy matcher are removed. Versioned `v1-` entries and the
+/// live `config.toml` survive.
 pub fn cache_file_locations() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(home) = std::env::var_os("HOME") {
         dirs.push(Path::new(&home).join(".config").join(CACHE_DIR_NAME));
     }
+    dirs.push(crate::cache_dir::get_cache_home());
     dirs
 }
 
@@ -213,10 +206,9 @@ mod tests {
     }
 
     // claim: issue1-GUAR — legacy-named cache files are removed on first
-    // start. The sweep visits the cache directory the current layout no
-    // longer uses ($HOME/.config/pinentry-cache, the pre-xdg fallback root)
-    // and removes exactly the legacy-named files there; the directory itself
-    // is preserved.
+    // start from historical config and XDG cache locations. Exactly the
+    // unversioned legacy-named files are removed; directories, config.toml,
+    // and v1- entries survive.
     #[test]
     fn legacy_cleanup_removes_legacy_files() {
         let root = sandbox_root("removes");
@@ -242,6 +234,7 @@ mod tests {
 
         with_sandbox_env(|| {
             std::env::set_var("XDG_CONFIG_HOME", &config_home);
+            std::env::set_var("XDG_CACHE_HOME", root.join("missing-xdg-cache"));
             std::env::set_var("HOME", &home);
 
             let removed = remove_legacy_cache_files();
@@ -259,14 +252,14 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    // Regression guard for R1.F1/F2 and R2.F1: the sweep must never destroy
-    // live data or unrelated user files.
+    // Regression guard for R1.F1/F2 and R4.F2: the sweep must remove only
+    // old unversioned entries without destroying live data or user files.
     // Scenario mirrors a real desktop layout with XDG_CACHE_HOME unset:
     //   - live config: $HOME/.config/pinentry-cache/config.toml (same dir as
     //     the pre-xdg cache fallback)
     //   - current-layout cache entries: $HOME/.cache/pinentry-cache with the
     //     v1- version prefix (versioned names are shape-distinct from legacy)
-    //   - legacy leftovers: legacy-named files in the fallback dir
+    //   - legacy leftovers in both the fallback and default XDG cache dirs
     //   - an unrelated user file whose name merely contains a %hh sequence
     // Only the legacy-named files may be removed.
     #[test]
@@ -285,6 +278,9 @@ mod tests {
         // Current-layout cache entry (versioned name) — must survive.
         let current_entry = current_cache.join("v1-ssh%3Akey%40example");
         std::fs::write(&current_entry, b"current-layout-entry").expect("seed entry");
+        // An old unversioned entry in the default XDG cache dir — must go.
+        let default_xdg_legacy = current_cache.join("default%2Flegacy");
+        std::fs::write(&default_xdg_legacy, b"plaintext-pin").expect("seed default XDG legacy");
         // A versioned entry sitting in the fallback dir — must also survive:
         // only un-versioned legacy names are removed.
         let versioned_in_fallback = config_prefix.join("v1-ssh%3Akey%40example");
@@ -305,7 +301,7 @@ mod tests {
 
             let removed = remove_legacy_cache_files();
 
-            assert_eq!(removed, 1, "only the legacy-named file may be removed");
+            assert_eq!(removed, 2, "both legacy-named files must be removed");
             assert!(live_config.exists(), "live config.toml must survive");
             assert!(
                 current_entry.exists(),
@@ -316,19 +312,21 @@ mod tests {
                 "versioned entry in the fallback dir must survive"
             );
             assert!(user_file.exists(), "unrelated user file must survive");
-            assert!(!legacy_entry.exists(), "legacy-named file must be removed");
+            assert!(!legacy_entry.exists(), "fallback legacy file must be removed");
+            assert!(
+                !default_xdg_legacy.exists(),
+                "default XDG legacy file must be removed"
+            );
         });
 
         std::fs::remove_dir_all(&root).ok();
     }
 
-    // Regression guard for R2.F1: $XDG_CACHE_HOME/pinentry-cache is the
-    // current cache directory whenever XDG_CACHE_HOME is set — the xdg crate
-    // resolves it exactly that way. Legacy and live entries there are
-    // indistinguishable by name, so the sweep must never touch that
-    // location at all.
+    // Regression guard for R4.F2: an explicit XDG cache home is swept, but
+    // only unversioned legacy names are removed. Versioned entries and
+    // config.toml survive.
     #[test]
-    fn legacy_cleanup_never_sweeps_xdg_cache_home_dir() {
+    fn legacy_cleanup_removes_old_xdg_cache_home_entries() {
         let root = sandbox_root("xdg-cache-home");
         let cache_home = root.join("cache");
         let config_home = root.join("config");
@@ -337,11 +335,10 @@ mod tests {
         std::fs::create_dir_all(&xdg_cache_dir).expect("seed xdg cache dir");
         std::fs::create_dir_all(home.join(".config")).expect("seed home");
 
-        // A current-layout entry (versioned) and an old-shape entry both sit
-        // in the live cache dir; both must survive untouched.
         let versioned_entry = xdg_cache_dir.join("v1-ssh%3Akey%40example");
         let old_shape_entry = xdg_cache_dir.join("ssh%3Akey%40example");
-        for f in [&versioned_entry, &old_shape_entry] {
+        let live_config = xdg_cache_dir.join(LIVE_CONFIG_FILE);
+        for f in [&versioned_entry, &old_shape_entry, &live_config] {
             std::fs::write(f, b"live-or-legacy-content").expect("seed entry");
         }
 
@@ -352,9 +349,10 @@ mod tests {
 
             let removed = remove_legacy_cache_files();
 
-            assert_eq!(removed, 0, "the live XDG cache dir must never be swept");
+            assert_eq!(removed, 1, "only the old unversioned entry must be removed");
             assert!(versioned_entry.exists(), "versioned entry must survive");
-            assert!(old_shape_entry.exists(), "old-shape entry must survive");
+            assert!(!old_shape_entry.exists(), "old-shape entry must be removed");
+            assert!(live_config.exists(), "config.toml must survive");
         });
 
         std::fs::remove_dir_all(&root).ok();
