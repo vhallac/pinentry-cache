@@ -11,7 +11,7 @@ use sha2::Sha256;
 use serde::{Serialize, Deserialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::path::{Path, PathBuf};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use tinyfiledialogs::password_box;
 use tokio::io::{self, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -27,6 +27,8 @@ const AES_GCM_NONCE_LEN: usize = 12; // Fixed for AES GCM
 const PBKDF2_ITERATIONS: u32 = 100_000;
 /// Cache file mode (issue #1): owner read/write only.
 const CACHE_FILE_MODE: u32 = 0o600;
+#[cfg(test)]
+const TEST_WRAPPING_PASSWORD: &str = "test wrapping password";
 
 #[derive(Serialize,Deserialize)]
 struct PinInfo {
@@ -42,9 +44,28 @@ struct EncryptedPin {
 }
 
 fn ask_password(title: &str, key_info: &str) -> Option<String> {
-    let description = format!("Please enter password for {key_info}:");
+    #[cfg(not(test))]
+    {
+        let description = format!("Please enter password for {key_info}:");
+        password_box(title, &description)
+    }
 
-    password_box(title, &description)
+    #[cfg(test)]
+    {
+        // Reference but never invoke the production prompt in test builds.
+        let _ = (title, key_info, password_box);
+        Some(TEST_WRAPPING_PASSWORD.to_string())
+    }
+}
+
+#[cfg(not(test))]
+fn get_diversifier() -> std::result::Result<Vec<u8>, String> {
+    keyring::get_or_create_diversifier()
+}
+
+#[cfg(test)]
+fn get_diversifier() -> std::result::Result<Vec<u8>, String> {
+    Ok(vec![0x5A; keyring::DIVERSIFIER_LEN])
 }
 
 pub async fn is_pin_cached(key_info: &str) -> bool {
@@ -71,7 +92,7 @@ pub async fn cache_pin(key_info: &str, pin: &str) -> Result<()> {
 
     // Fail-closed rule (issue #1): no un-diversified fallback. Without the
     // per-login-session keyring secret we cannot produce a diversified KDF input.
-    let diversifier = match keyring::get_or_create_diversifier() {
+    let diversifier = match get_diversifier() {
         Ok(secret) => secret,
         Err(e) => {
             error!("Cannot cache passphrase for key \"{key_info}\": {e}");
@@ -96,20 +117,22 @@ pub async fn cache_pin(key_info: &str, pin: &str) -> Result<()> {
 
 async fn save_encrypted_pin(data: &EncryptedPin, path: &Path) -> Result<()> {
     // Issue #1 (MSS step 5 / extensions 5.a, 5.b): before any write,
-    // ensure the cache directory exists with mode 0700 and tighten it if a
-    // pre-existing directory is broader than that.
+    // ensure the cache directory exists with mode 0700 and correct a
+    // pre-existing directory whose mode differs from that.
     cache_dir::ensure_cache_dir(path.parent().unwrap_or_else(|| Path::new(".")))?;
 
-    // Write through a fresh temp file created exclusively with mode 0600
-    // and move it into place atomically. This never reuses an old inode,
-    // so a pre-existing broad-mode entry (5.b) is replaced by a new file
-    // that can only be accessed by the owner.
+    // Write through a fresh temp file created exclusively, explicitly set
+    // it to mode 0600 because creation modes are filtered by the umask, and
+    // move it into place atomically. This never reuses an old inode, so a
+    // pre-existing broad-mode entry (5.b) is replaced by a new file that can
+    // only be accessed by the owner.
     let tmp_path = temp_write_path(path);
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(CACHE_FILE_MODE)
         .open(&tmp_path)?;
+    file.set_permissions(std::fs::Permissions::from_mode(CACHE_FILE_MODE))?;
     let mut file = fs::File::from_std(file);
 
     let bin_data = bincode::serialize(&data)
@@ -578,6 +601,61 @@ mod tests {
 
         assert_eq!(current_mode(cache_dir), 0o700, "new cache dir must be 0700");
         assert_eq!(current_mode(&entry), 0o600, "new cache file must be 0600");
+    }
+
+    // claim: issue1-SC-1/5/perms_public_cache_write_under_owner_bit_restrictive_umask
+    // claim text: a public cache write succeeds under owner-bit-restrictive umasks and leaves an exactly 0700 directory and 0600 file containing readable, decodable cache content (issue #1 MSS step 5; review R6.F1).
+    // scenario: Scenario: Public cache write under owner-bit-restrictive umasks
+    //   Given a readable config fixture and no pinentry-cache directory
+    //   And the process umask is 0100, 0200, or 0400, tested separately
+    //   When the public cache_pin write path is invoked with only the keyring and password prompt stubbed
+    //   Then the write succeeds
+    //   And the cache directory mode is exactly 0700
+    //   And the fresh cache file mode is exactly 0600
+    //   And the cache content is readable and decrypts to the original PIN
+    #[tokio::test]
+    async fn perms_public_cache_write_under_owner_bit_restrictive_umask() {
+        for mask in [0o100, 0o200, 0o400] {
+            let _env = setup_isolated_env();
+            let _umask = UmaskGuard::new(mask);
+            let key_info = format!("public-write-{mask:o}");
+            let entry = cache_file_path(&key_info);
+            let cache_dir = entry.parent().expect("cache file parent");
+            assert!(
+                !cache_dir.exists(),
+                "cache dir must be absent before umask {mask:o} write"
+            );
+
+            cache_pin(&key_info, PIN).await.unwrap_or_else(|e| {
+                panic!("public cache write failed under umask {mask:o}: {e}")
+            });
+
+            assert_eq!(
+                current_mode(cache_dir),
+                0o700,
+                "cache dir mode under umask {mask:o}"
+            );
+            assert_eq!(
+                current_mode(&entry),
+                0o600,
+                "cache file mode under umask {mask:o}"
+            );
+
+            let encoded = fs::read_to_string(&entry)
+                .await
+                .expect("cache entry must be readable");
+            let pin_info_bytes = BASE64_STANDARD
+                .decode(encoded)
+                .expect("cache entry must be base64");
+            let pin_info: PinInfo =
+                bincode::deserialize(&pin_info_bytes).expect("decode pin info");
+            let encrypted: EncryptedPin = bincode::deserialize(&pin_info.encrypted_pin)
+                .expect("decode encrypted pin");
+            let diversifier = get_diversifier().expect("test diversifier");
+            let decrypted = decrypt_pin(TEST_WRAPPING_PASSWORD, &encrypted, &diversifier)
+                .expect("cache entry must decrypt");
+            assert_eq!(decrypted, PIN, "decoded PIN under umask {mask:o}");
+        }
     }
 
     // claim: issue1-EXT-5b — an existing broad-mode cache file is replaced
