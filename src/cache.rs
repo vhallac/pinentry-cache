@@ -604,57 +604,98 @@ mod tests {
     }
 
     // claim: issue1-SC-1/5/perms_public_cache_write_under_owner_bit_restrictive_umask
-    // claim text: a public cache write succeeds under owner-bit-restrictive umasks and leaves an exactly 0700 directory and 0600 file containing readable, decodable cache content (issue #1 MSS step 5; review R6.F1).
+    // claim text: a public cache write succeeds with the XDG cache parent present or absent under owner-bit-restrictive umasks, leaves every newly created directory exactly 0700 and the fresh file exactly 0600 with readable, decodable content, and preserves pre-existing ancestor modes (issue #1 MSS step 5; reviews R6.F1 and R7.F1).
     // scenario: Scenario: Public cache write under owner-bit-restrictive umasks
     //   Given a readable config fixture and no pinentry-cache directory
+    //   And the XDG cache parent is present or absent, tested separately
+    //   And the nearest pre-existing ancestor has mode 0755
     //   And the process umask is 0100, 0200, or 0400, tested separately
     //   When the public cache_pin write path is invoked with only the keyring and password prompt stubbed
     //   Then the write succeeds
-    //   And the cache directory mode is exactly 0700
+    //   And every newly created directory has mode exactly 0700
+    //   And the pre-existing ancestor mode is unchanged
     //   And the fresh cache file mode is exactly 0600
     //   And the cache content is readable and decrypts to the original PIN
     #[tokio::test]
     async fn perms_public_cache_write_under_owner_bit_restrictive_umask() {
         for mask in [0o100, 0o200, 0o400] {
-            let _env = setup_isolated_env();
-            let _umask = UmaskGuard::new(mask);
-            let key_info = format!("public-write-{mask:o}");
-            let entry = cache_file_path(&key_info);
-            let cache_dir = entry.parent().expect("cache file parent");
-            assert!(
-                !cache_dir.exists(),
-                "cache dir must be absent before umask {mask:o} write"
-            );
+            for parent_present in [true, false] {
+                let _env = setup_isolated_env();
+                let _umask = UmaskGuard::new(mask);
+                let key_info = format!("public-write-{mask:o}-{parent_present}");
+                let entry = cache_file_path(&key_info);
+                let cache_dir = entry.parent().expect("cache file parent");
+                let cache_home = cache_dir.parent().expect("XDG cache home");
+                let existing_ancestor = if parent_present {
+                    cache_home
+                } else {
+                    cache_home.parent().expect("pre-existing test directory")
+                };
+                std::fs::set_permissions(
+                    existing_ancestor,
+                    std::fs::Permissions::from_mode(0o755),
+                )
+                .expect("set pre-existing ancestor mode");
 
-            cache_pin(&key_info, PIN).await.unwrap_or_else(|e| {
-                panic!("public cache write failed under umask {mask:o}: {e}")
-            });
+                if !parent_present {
+                    fs::remove_dir(cache_home)
+                        .await
+                        .expect("remove XDG cache home");
+                }
+                assert_eq!(
+                    cache_home.exists(),
+                    parent_present,
+                    "XDG cache parent presence before umask {mask:o} write"
+                );
+                assert!(
+                    !cache_dir.exists(),
+                    "cache dir must be absent before umask {mask:o} write"
+                );
 
-            assert_eq!(
-                current_mode(cache_dir),
-                0o700,
-                "cache dir mode under umask {mask:o}"
-            );
-            assert_eq!(
-                current_mode(&entry),
-                0o600,
-                "cache file mode under umask {mask:o}"
-            );
+                cache_pin(&key_info, PIN).await.unwrap_or_else(|e| {
+                    panic!(
+                        "public cache write failed under umask {mask:o} with parent_present={parent_present}: {e}"
+                    )
+                });
 
-            let encoded = fs::read_to_string(&entry)
-                .await
-                .expect("cache entry must be readable");
-            let pin_info_bytes = BASE64_STANDARD
-                .decode(encoded)
-                .expect("cache entry must be base64");
-            let pin_info: PinInfo =
-                bincode::deserialize(&pin_info_bytes).expect("decode pin info");
-            let encrypted: EncryptedPin = bincode::deserialize(&pin_info.encrypted_pin)
-                .expect("decode encrypted pin");
-            let diversifier = get_diversifier().expect("test diversifier");
-            let decrypted = decrypt_pin(TEST_WRAPPING_PASSWORD, &encrypted, &diversifier)
-                .expect("cache entry must decrypt");
-            assert_eq!(decrypted, PIN, "decoded PIN under umask {mask:o}");
+                if !parent_present {
+                    assert_eq!(
+                        current_mode(cache_home),
+                        0o700,
+                        "new XDG cache home mode under umask {mask:o}"
+                    );
+                }
+                assert_eq!(
+                    current_mode(existing_ancestor),
+                    0o755,
+                    "pre-existing ancestor mode under umask {mask:o} with parent_present={parent_present}"
+                );
+                assert_eq!(
+                    current_mode(cache_dir),
+                    0o700,
+                    "cache dir mode under umask {mask:o}"
+                );
+                assert_eq!(
+                    current_mode(&entry),
+                    0o600,
+                    "cache file mode under umask {mask:o}"
+                );
+
+                let encoded = fs::read_to_string(&entry)
+                    .await
+                    .expect("cache entry must be readable");
+                let pin_info_bytes = BASE64_STANDARD
+                    .decode(encoded)
+                    .expect("cache entry must be base64");
+                let pin_info: PinInfo =
+                    bincode::deserialize(&pin_info_bytes).expect("decode pin info");
+                let encrypted: EncryptedPin = bincode::deserialize(&pin_info.encrypted_pin)
+                    .expect("decode encrypted pin");
+                let diversifier = get_diversifier().expect("test diversifier");
+                let decrypted = decrypt_pin(TEST_WRAPPING_PASSWORD, &encrypted, &diversifier)
+                    .expect("cache entry must decrypt");
+                assert_eq!(decrypted, PIN, "decoded PIN under umask {mask:o}");
+            }
         }
     }
 
