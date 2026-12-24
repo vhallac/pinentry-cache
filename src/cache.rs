@@ -1,8 +1,6 @@
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
 use base64::prelude::*;
-use bincode::config::standard as bincode_standard;
-use bincode::serde::{decode_from_slice, encode_to_vec as bincode_encode_to_vec};
 use hmac::Hmac;
 use log::{error, info};
 use pbkdf2::pbkdf2;
@@ -136,7 +134,7 @@ async fn save_encrypted_pin(data: &EncryptedPin, path: &Path) -> Result<()> {
     file.set_permissions(std::fs::Permissions::from_mode(CACHE_FILE_MODE))?;
     let mut file = fs::File::from_std(file);
 
-    let bin_data = bincode_encode_to_vec(data, bincode_standard()).map_err(|e| {
+    let bin_data = postcard::to_allocvec(data).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("Failed to serialize data: {e}"),
@@ -150,7 +148,7 @@ async fn save_encrypted_pin(data: &EncryptedPin, path: &Path) -> Result<()> {
         encrypted_pin: bin_data,
     };
 
-    let bin_pin_info = bincode_encode_to_vec(&pin_info, bincode_standard()).map_err(|e| {
+    let bin_pin_info = postcard::to_allocvec(&pin_info).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("Failed to serialize passphrase info: {e}"),
@@ -279,17 +277,15 @@ async fn do_read_cached_pin(key_info: &str, key_cache_file: &Path) -> io::Result
         };
 
         if let Some(password) = ask_password("Decrypt cached passphrase", key_info) {
-            let encrypted_pin = decode_from_slice::<EncryptedPin, _>(
+            let encrypted_pin = postcard::from_bytes::<EncryptedPin>(
                 pin_info.encrypted_pin.as_slice(),
-                bincode_standard(),
             )
             .map_err(|e| {
                 io::Error::new(
                     io::ErrorKind::Other,
                     format!("Failed to deserialize passphrase cache file: {e}"),
                 )
-            })?
-            .0;
+            })?;
 
             let pin = decrypt_pin(&password, &encrypted_pin, &diversifier).map_err(|e| {
                 io::Error::new(
@@ -335,14 +331,12 @@ async fn load_encrypted_pin(path: &Path) -> Result<PinInfo> {
         )
     })?;
 
-    decode_from_slice::<PinInfo, _>(&bin_data, bincode_standard())
-        .map(|(v, _)| v)
-        .map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::Other,
-                format!("Failed to deserialize passphrase cache file: {e}"),
-            )
-        })
+    postcard::from_bytes::<PinInfo>(&bin_data).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::Other,
+            format!("Failed to deserialize passphrase cache file: {e}"),
+        )
+    })
 }
 
 fn encrypt_pin(password: &str, pin: &str, diversifier: &[u8]) -> Result<EncryptedPin> {
@@ -757,13 +751,10 @@ mod tests {
                 let pin_info_bytes = BASE64_STANDARD
                     .decode(encoded)
                     .expect("cache entry must be base64");
-                let pin_info: PinInfo = decode_from_slice(&pin_info_bytes, bincode_standard())
-                    .expect("decode pin info")
-                    .0;
+                let pin_info: PinInfo =
+                    postcard::from_bytes(&pin_info_bytes).expect("decode pin info");
                 let encrypted: EncryptedPin =
-                    decode_from_slice(&pin_info.encrypted_pin, bincode_standard())
-                        .expect("decode encrypted pin")
-                        .0;
+                    postcard::from_bytes(&pin_info.encrypted_pin).expect("decode encrypted pin");
                 let diversifier = get_diversifier().expect("test diversifier");
                 let decrypted = decrypt_pin(TEST_WRAPPING_PASSWORD, &encrypted, &diversifier)
                     .expect("cache entry must decrypt");

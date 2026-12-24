@@ -15,7 +15,7 @@ sha2 = "0.10"
 rand = "0.8"
 hmac = "0.12"
 aes-gcm = "0.10"
-bincode = { version = "2", features = ["serde"] }
+postcard = { version = "1", default-features = false, features = ["use-std"] }
 percent-encoding = "2.3"
 tinyfiledialogs = "3.9"
 log = "0.4"
