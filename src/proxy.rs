@@ -181,7 +181,7 @@ impl CachingProxy {
         handle
     }
 
-    fn process_request(line: &String) -> ProxyAction {
+    fn process_request<'a>(line: &'a str) -> ProxyAction<'a> {
         let (command, param) = line.split_once(' ').unwrap_or((line, ""));
         match command.to_lowercase().as_str() {
             "setkeyinfo" => ProxyAction::StoreKeyInfo(param),
@@ -192,7 +192,7 @@ impl CachingProxy {
         }
     }
 
-    fn process_response(line: &String) -> ProxyAction {
+    fn process_response<'a>(line: &'a str) -> ProxyAction<'a> {
         let (command, param) = line.split_once(' ').unwrap_or((line, ""));
         match command.to_lowercase().as_str() {
             "d" => ProxyAction::AdditionalData(param),
