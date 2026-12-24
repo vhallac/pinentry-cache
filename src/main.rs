@@ -22,7 +22,7 @@ mod legacy;
 mod pipe;
 mod proxy;
 
-use chrono::Local;
+use jiff::ZonedDateTime;
 use fern::Dispatch;
 use log::LevelFilter;
 use std::path::PathBuf;
@@ -64,7 +64,7 @@ fn setup_logger() -> Result<(), fern::InitError> {
         .format(|out, message, record| {
             out.finish(format_args!(
                 "{}[{}][{}] {}",
-                Local::now().format("[%Y-%m-%d %H:%M:%S]"),
+                ZonedDateTime::now().strftime("[%Y-%m-%d %H:%M:%S]"),
                 record.level(),
                 record.target(),
                 message
