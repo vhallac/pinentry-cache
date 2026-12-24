@@ -159,11 +159,12 @@ fn validate_diversifier(secret: &[u8]) -> Result<(), String> {
 }
 
 fn user_keyring() -> Result<KeyRing, KeyError> {
-    // The user-session keyring persists across processes within a login
-    // session but is destroyed when the user's last session ends or on reboot
-    // — exactly the scope we want for a per-login-session secret. Create it if
-    // the session has none yet.
-    KeyRing::from_special_id(KeyRingIdentifier::UserSession, true)
+    // Use the user keyring (@u, _uid.<n>) instead of the user-session
+    // keyring. Keys added to @u are linked into the uid keyring, so every
+    // process of the same uid (e.g. the user's shell) possesses them and can
+    // read them; with UserSession the key stayed confined to the daemon's
+    // own session keyring and was owner-view-only from outside.
+    KeyRing::from_special_id(KeyRingIdentifier::User, true)
 }
 
 fn read_existing_key(ring: &KeyRing) -> Result<Vec<u8>, KeyError> {
