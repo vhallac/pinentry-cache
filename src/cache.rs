@@ -250,7 +250,7 @@ async fn do_read_cached_pin(key_info: &str, key_cache_file: &Path) -> io::Result
         // Fail-closed rule (issue #1): decrypting requires the per-login-session
         // keyring secret. On failure the caller deletes the stale file and
         // reports a cache miss — story extensions 3.a/4.a.
-        let diversifier = match keyring::get_or_create_diversifier() {
+        let diversifier = match get_diversifier() {
             Ok(secret) => secret,
             Err(e) => {
                 info!("Keyring unavailable while reading cached passphrase for key \"{key_info}\": {e}");
@@ -521,6 +521,65 @@ mod tests {
         encrypt_pin(WRAPPING_PASSWORD, PIN, &[0x5Au8; 32]).expect("encrypt")
     }
 
+    // claim: issue9-GUAR/GUAR/cache_pin_read_cached_pin_postcard_roundtrip
+    // claim text: a PIN written through the public cache path remains decodable and readable through the public read path after the postcard serialization change.
+    // scenario: Scenario: Public cache round trip uses postcard
+    //   Given an isolated cache with the test keyring diversifier available
+    //   When the public cache_pin function writes a PIN
+    //   And the cache file and encrypted payload are decoded as postcard
+    //   And the public read_cached_pin function reads the entry
+    //   Then the read returns the original PIN
+    #[tokio::test]
+    async fn cache_pin_read_cached_pin_postcard_roundtrip() {
+        let _env = setup_isolated_env();
+        let key_info = "postcard-roundtrip";
+        cache_pin(key_info, PIN).await.expect("cache write must succeed");
+
+        let path = cache_file_path(key_info);
+        let encoded = fs::read_to_string(&path).await.expect("read cache file");
+        let pin_info_bytes = BASE64_STANDARD.decode(encoded).expect("decode base64");
+        let pin_info: PinInfo =
+            postcard::from_bytes(&pin_info_bytes).expect("decode postcard pin info");
+        let _encrypted: EncryptedPin = postcard::from_bytes(&pin_info.encrypted_pin)
+            .expect("decode postcard encrypted payload");
+
+        let decoded = read_cached_pin(key_info).await.expect("read cached PIN");
+        assert_eq!(decoded, PIN);
+    }
+
+    // claim: issue1-SC-2-EXT-2a/E2a/expired_cache_entry_is_deleted_and_reports_cache_miss
+    // claim text: an expired cache entry is deleted and reported as a cache miss, preserving existing behavior after the postcard serialization change.
+    // scenario: Scenario: Expired cache entry is deleted
+    //   Given a cache entry written through the public cache path
+    //   And the entry expiration timestamp is in the past
+    //   When the public read_cached_pin function reads the entry
+    //   Then the read reports a cache miss
+    //   And the cache file is deleted
+    #[tokio::test]
+    async fn expired_cache_entry_is_deleted_and_reports_cache_miss() {
+        let _env = setup_isolated_env();
+        let key_info = "expired-entry";
+        cache_pin(key_info, PIN).await.expect("cache write must succeed");
+
+        let path = cache_file_path(key_info);
+        let encoded = fs::read_to_string(&path).await.expect("read cache file");
+        let pin_info_bytes = BASE64_STANDARD.decode(encoded).expect("decode base64");
+        let mut pin_info: PinInfo =
+            postcard::from_bytes(&pin_info_bytes).expect("decode postcard pin info");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time")
+            .as_secs();
+        pin_info.expire_at = now - 1;
+        let pin_info_bytes = postcard::to_allocvec(&pin_info).expect("encode postcard pin info");
+        let encoded = BASE64_STANDARD.encode(pin_info_bytes);
+        fs::write(&path, encoded).await.expect("seed expired cache entry");
+
+        let result = read_cached_pin(key_info).await;
+        assert!(result.is_err(), "expired entry must report a cache miss");
+        assert!(!path.exists(), "expired cache file must be deleted");
+    }
+
     // claim: R4.F4/perms_lookup_only_does_not_create_broad_cache_dir
     // claim text: lookup-only cache access does not create a broad cache directory.
     // scenario: Scenario: Lookup-only access under a permissive umask
@@ -698,8 +757,14 @@ mod tests {
         }
     }
 
-    // claim: issue1-EXT-5b — an existing broad-mode cache file is replaced
-    // by a fresh file with mode 0600 (new inode, not the old one).
+    // claim: issue1-EXT-5b/E5b/perms_broad_file_recreated_with_0600_on_fresh_inode
+    // claim text: atomic cache replacement preserves existing behavior: an existing broad-mode cache file is recreated with mode 0600 instead of reusing its inode, and successful rewrites leave no temporary files.
+    // scenario: Scenario: Broad cache file is atomically recreated
+    //   Given an existing cache entry has group/other permissions and a known inode
+    //   When a cache entry is saved
+    //   Then the entry is recreated with mode 0600
+    //   And the entry has a fresh inode
+    //   And the old content is gone
     #[tokio::test]
     async fn perms_broad_file_recreated_with_0600_on_fresh_inode() {
         let _env = setup_isolated_env();
@@ -728,7 +793,13 @@ mod tests {
         let _ = fs::remove_dir_all(&dir).await;
     }
 
-    // Atomic rewrite leaves no sibling temp debris behind.
+    // claim: issue1-EXT-5b/E5b/perms_no_temp_files_left_behind
+    // claim text: atomic cache replacement preserves existing behavior: an existing broad-mode cache file is recreated with mode 0600 instead of reusing its inode, and successful rewrites leave no temporary files.
+    // scenario: Scenario: Successful atomic rewrites leave no temporary files
+    //   Given a cache entry is saved repeatedly through temporary sibling files
+    //   When the saves complete
+    //   Then only the cache entry remains
+    //   And no temporary sibling files remain
     #[tokio::test]
     async fn perms_no_temp_files_left_behind() {
         let _env = setup_isolated_env();
