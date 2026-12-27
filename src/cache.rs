@@ -64,6 +64,8 @@ fn get_diversifier() -> std::result::Result<Vec<u8>, String> {
 
 #[cfg(test)]
 fn get_diversifier() -> std::result::Result<Vec<u8>, String> {
+    // Reference but never invoke the production keyring path in test builds.
+    let _ = keyring::get_or_create_diversifier;
     Ok(vec![0x5A; keyring::DIVERSIFIER_LEN])
 }
 
