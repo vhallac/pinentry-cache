@@ -601,7 +601,9 @@ mod tests {
     async fn cache_pin_read_cached_pin_postcard_roundtrip() {
         let _env = setup_isolated_env();
         let key_info = "postcard-roundtrip";
-        cache_pin(key_info, PIN).await.expect("cache write must succeed");
+        cache_pin(key_info, PIN)
+            .await
+            .expect("cache write must succeed");
 
         let path = cache_file_path(key_info);
         let encoded = fs::read_to_string(&path).await.expect("read cache file");
@@ -627,7 +629,9 @@ mod tests {
     async fn expired_cache_entry_is_deleted_and_reports_cache_miss() {
         let _env = setup_isolated_env();
         let key_info = "expired-entry";
-        cache_pin(key_info, PIN).await.expect("cache write must succeed");
+        cache_pin(key_info, PIN)
+            .await
+            .expect("cache write must succeed");
 
         let path = cache_file_path(key_info);
         let encoded = fs::read_to_string(&path).await.expect("read cache file");
@@ -641,7 +645,9 @@ mod tests {
         pin_info.expire_at = now - 1;
         let pin_info_bytes = postcard::to_allocvec(&pin_info).expect("encode postcard pin info");
         let encoded = BASE64_STANDARD.encode(pin_info_bytes);
-        fs::write(&path, encoded).await.expect("seed expired cache entry");
+        fs::write(&path, encoded)
+            .await
+            .expect("seed expired cache entry");
 
         let result = read_cached_pin(key_info).await;
         assert!(result.is_err(), "expired entry must report a cache miss");
