@@ -14,21 +14,20 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-mod config;
 mod cache;
 mod cache_dir;
+mod config;
 mod keyring;
 mod legacy;
 mod pipe;
 mod proxy;
 
-use jiff::ZonedDateTime;
 use fern::Dispatch;
+use jiff::ZonedDateTime;
 use log::LevelFilter;
 use std::path::PathBuf;
 
 use crate::config::{get_log_file, get_log_level};
-
 
 #[tokio::main]
 async fn main() -> Result<(), String> {
@@ -56,26 +55,25 @@ fn setup_logger() -> Result<(), fern::InitError> {
         "info" => LevelFilter::Info,
         "debug" => LevelFilter::Debug,
         "trace" => LevelFilter::Trace,
-        _ => LevelFilter::Error
+        _ => LevelFilter::Error,
     };
 
     // Create the logger and configure it
-    let dispatch = Dispatch::new()
-        .format(|out, message, record| {
-            out.finish(format_args!(
-                "{}[{}][{}] {}",
-                ZonedDateTime::now().strftime("[%Y-%m-%d %H:%M:%S]"),
-                record.level(),
-                record.target(),
-                message
-            ))
-        });
+    let dispatch = Dispatch::new().format(|out, message, record| {
+        out.finish(format_args!(
+            "{}[{}][{}] {}",
+            ZonedDateTime::now().strftime("[%Y-%m-%d %H:%M:%S]"),
+            record.level(),
+            record.target(),
+            message
+        ))
+    });
     match get_log_file() {
         Some(file) => dispatch.chain(fern::log_file(maybe_expand_home(&file))?),
-        None => dispatch.chain(std::io::stderr())
+        None => dispatch.chain(std::io::stderr()),
     }
-        .level(log_level)
-        .apply()?;
+    .level(log_level)
+    .apply()?;
 
     Ok(())
 }

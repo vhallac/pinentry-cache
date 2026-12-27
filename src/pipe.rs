@@ -15,20 +15,20 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 use log::{error, info, trace, warn};
-use tokio::io::{self, BufReader, AsyncRead, AsyncWrite, AsyncBufReadExt, AsyncWriteExt};
+use tokio::io::{self, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::select;
-use tokio::sync::mpsc::{self, Sender, Receiver};
+use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::task::JoinHandle;
 
 pub enum Received {
     ReqData(String),
     RspData(String),
-    Stopping
+    Stopping,
 }
 
 enum Action {
     SendOutput(String),
-    Stop
+    Stop,
 }
 
 pub struct RequestPipe;
@@ -38,7 +38,6 @@ pub trait PipeIncoming {
     fn received(&self, line: String) -> Received;
 
     fn kind(&self) -> &'static str;
-
 }
 
 impl PipeIncoming for RequestPipe {
@@ -61,15 +60,13 @@ impl PipeIncoming for ResponsePipe {
     }
 }
 
-pub struct WatchedPipe
-{
+pub struct WatchedPipe {
     kind: &'static str,
     handle: Option<JoinHandle<()>>,
     tx: Sender<Action>,
 }
 
-impl WatchedPipe
-{
+impl WatchedPipe {
     pub fn new<G, I, O>(
         pipe_incoming: G,
         input: I,
@@ -91,7 +88,8 @@ impl WatchedPipe
                 incoming_tx,
                 rx,
                 pipe_incoming,
-            ).await;
+            )
+            .await;
         });
 
         Self {
@@ -107,8 +105,7 @@ impl WatchedPipe
         incoming_tx: Sender<Received>,
         mut outgoing_rx: Receiver<Action>,
         pipe_incoming: G,
-    )
-    where
+    ) where
         G: PipeIncoming + 'static,
         I: AsyncRead + Unpin + Send + 'static,
         O: AsyncWrite + Unpin + Send + 'static,
@@ -168,13 +165,21 @@ impl WatchedPipe
 
     pub async fn output_line(&self, line: &String) -> io::Result<()> {
         let output = format!("{line}\n");
-        self.tx.send(Action::SendOutput(output)).await
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("{}: failed to send output: {e}", self.kind)))
+        self.tx.send(Action::SendOutput(output)).await.map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::Other,
+                format!("{}: failed to send output: {e}", self.kind),
+            )
+        })
     }
 
     pub async fn stop(&self) -> io::Result<()> {
-        self.tx.send(Action::Stop).await
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("{}: failed to stop: {e}", self.kind)))
+        self.tx.send(Action::Stop).await.map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::Other,
+                format!("{}: failed to stop: {e}", self.kind),
+            )
+        })
     }
 
     pub async fn wait(&mut self) {

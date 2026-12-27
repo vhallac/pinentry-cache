@@ -140,9 +140,7 @@ where
     })?;
 
     let stored = read(&ring).map_err(|e| {
-        format!(
-            "Failed to read back keyring diversifier \"{DIVERSIFIER_DESCRIPTION}\": {e}"
-        )
+        format!("Failed to read back keyring diversifier \"{DIVERSIFIER_DESCRIPTION}\": {e}")
     })?;
     validate_diversifier(&stored)?;
     Ok(stored)
@@ -222,12 +220,7 @@ mod tests {
     }
 
     fn get_with_fake(store: &SharedFakeStore) -> Result<Vec<u8>, String> {
-        get_or_create_diversifier_with(
-            || fake_open(store),
-            fake_lookup,
-            fake_add,
-            fake_read,
-        )
+        get_or_create_diversifier_with(|| fake_open(store), fake_lookup, fake_add, fake_read)
     }
 
     // claim: issue1-SC-1/3/keyring_diversifier_roundtrip_stable
@@ -322,7 +315,10 @@ mod tests {
             fake_read,
         );
         let error = result.expect_err("lookup failure must fail closed");
-        assert!(error.contains("Failed to look up"), "unexpected error: {error}");
+        assert!(
+            error.contains("Failed to look up"),
+            "unexpected error: {error}"
+        );
     }
 
     // claim: issue1-EXT-2a/E2a/keyring_diversifier_fails_closed_when_add_fails
@@ -341,7 +337,10 @@ mod tests {
             fake_read,
         );
         let error = result.expect_err("add failure must fail closed");
-        assert!(error.contains("Failed to create"), "unexpected error: {error}");
+        assert!(
+            error.contains("Failed to create"),
+            "unexpected error: {error}"
+        );
     }
 
     // claim: issue1-EXT-3a/E3a/keyring_diversifier_fails_closed_when_readback_fails
@@ -360,7 +359,10 @@ mod tests {
             |_| Err(KeyError::AccessDenied),
         );
         let error = result.expect_err("read-back failure must fail closed");
-        assert!(error.contains("Failed to read back"), "unexpected error: {error}");
+        assert!(
+            error.contains("Failed to read back"),
+            "unexpected error: {error}"
+        );
     }
 
     // claim: issue1-SC-1/3/keyring_diversifier_read_path_returns_exact_secret

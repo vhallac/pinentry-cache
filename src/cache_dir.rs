@@ -78,7 +78,10 @@ pub fn ensure_cache_dir(dir: &Path) -> io::Result<()> {
     }
     let mode = metadata.permissions().mode() & 0o7777;
     if mode != CACHE_DIR_MODE {
-        log::info!("Setting cache directory {:?} mode from {mode:o} to {CACHE_DIR_MODE:o}", dir);
+        log::info!(
+            "Setting cache directory {:?} mode from {mode:o} to {CACHE_DIR_MODE:o}",
+            dir
+        );
         let mut permissions = metadata.permissions();
         permissions.set_mode(CACHE_DIR_MODE);
         fs::set_permissions(dir, permissions)?;

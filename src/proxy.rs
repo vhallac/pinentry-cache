@@ -14,15 +14,15 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+use crate::cache::*;
+use crate::pipe::*;
 use log::{error, info, warn};
 use std::process::Stdio;
 use tokio::io;
-use tokio::sync::mpsc::{self, Sender, Receiver};
 use tokio::process::Command;
 use tokio::select;
+use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::task::JoinHandle;
-use crate::pipe::*;
-use crate::cache::*;
 
 enum ProxyAction<'a> {
     StoreKeyInfo(&'a str),
@@ -40,26 +40,36 @@ struct CachingProxy {
 }
 
 impl CachingProxy {
-
     pub async fn new() -> io::Result<Self> {
         let executable = crate::config::get_pinentry_program();
         info!("Configured pinentry program is {executable}");
 
         let mut child = Command::new(executable)
-        // TODO .args(args)
-        // TODO: allow config to contain entire command line
+            // TODO .args(args)
+            // TODO: allow config to contain entire command line
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to start pinentry '{}': {}", executable, e)))?;
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("Failed to start pinentry '{}': {}", executable, e),
+                )
+            })?;
         info!("Started the real pinentry successully");
 
         let child_stdin = child.stdin.take().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::BrokenPipe, "Child process stdin is unavailable")
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "Child process stdin is unavailable",
+            )
         })?;
         let child_stdout = child.stdout.take().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::BrokenPipe, "Child process stdout is unavailable")
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "Child process stdout is unavailable",
+            )
         })?;
         let (tx_child, rx_child): (Sender<Received>, Receiver<Received>) = mpsc::channel(32);
 
@@ -171,10 +181,7 @@ impl CachingProxy {
             }
             let _ = request.stop().await;
             let _ = response.stop().await;
-            tokio::join!(
-                request.wait(),
-                response.wait(),
-            );
+            tokio::join!(request.wait(), response.wait(),);
 
             info!("Proxy: done");
         });
@@ -188,7 +195,7 @@ impl CachingProxy {
             "seterror" => ProxyAction::StoreError(param),
             "getpin" => ProxyAction::MaybeReturnCachedPin,
             "bye" => ProxyAction::QuitAfterResponse,
-            _ => ProxyAction::Nothing
+            _ => ProxyAction::Nothing,
         }
     }
 
@@ -197,10 +204,9 @@ impl CachingProxy {
         match command.to_lowercase().as_str() {
             "d" => ProxyAction::AdditionalData(param),
             "ok" => ProxyAction::ResponseOk,
-            _ => ProxyAction::Nothing
+            _ => ProxyAction::Nothing,
         }
     }
-
 
     async fn maybe_get_cached_pin(maybe_key_info: &Option<String>) -> Option<String> {
         match maybe_key_info {
@@ -213,7 +219,7 @@ impl CachingProxy {
                     }
                 }
             }
-            _ => None
+            _ => None,
         }
     }
 
@@ -225,9 +231,10 @@ impl CachingProxy {
     }
 }
 
-pub async fn run() -> Result<(), String>{
-    let mut proxy = CachingProxy::new().await
-        .map_err(|e| { format!("**ERROR: {e}") })?;
+pub async fn run() -> Result<(), String> {
+    let mut proxy = CachingProxy::new()
+        .await
+        .map_err(|e| format!("**ERROR: {e}"))?;
     proxy.wait().await;
     Ok(())
 }

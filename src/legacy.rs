@@ -146,17 +146,12 @@ pub fn remove_legacy_cache_files() -> usize {
                     info!("Removed legacy cache file {:?}", path);
                     removed += 1;
                 }
-                Err(e) => warn!(
-                    "Legacy cache cleanup: cannot remove {:?}: {e}",
-                    path
-                ),
+                Err(e) => warn!("Legacy cache cleanup: cannot remove {:?}: {e}", path),
             }
         }
     }
     if removed > 0 {
-        info!(
-            "Legacy cache cleanup complete: {removed} legacy cache file(s) removed"
-        );
+        info!("Legacy cache cleanup complete: {removed} legacy cache file(s) removed");
     }
     removed
 }
@@ -244,9 +239,15 @@ mod tests {
                 assert!(!f.exists(), "legacy file {:?} must be gone", f);
             }
             // The directory itself is not legacy and must survive.
-            assert!(fallback_dir.exists(), "the cache directory itself must be kept");
+            assert!(
+                fallback_dir.exists(),
+                "the cache directory itself must be kept"
+            );
             // Flat layout: subdirectory contents untouched.
-            assert!(subdir_file.exists(), "subdirectory must not be recursed into");
+            assert!(
+                subdir_file.exists(),
+                "subdirectory must not be recursed into"
+            );
         });
 
         std::fs::remove_dir_all(&root).ok();
@@ -321,7 +322,10 @@ mod tests {
                 "versioned entry in the fallback dir must survive"
             );
             assert!(user_file.exists(), "unrelated user file must survive");
-            assert!(!legacy_entry.exists(), "fallback legacy file must be removed");
+            assert!(
+                !legacy_entry.exists(),
+                "fallback legacy file must be removed"
+            );
             assert!(
                 !default_xdg_legacy.exists(),
                 "default XDG legacy file must be removed"
@@ -387,17 +391,32 @@ mod tests {
         // Not the legacy scheme.
         assert!(!is_legacy_cache_name(""), "empty name");
         assert!(!is_legacy_cache_name("config.toml"), "plain name");
-        assert!(!is_legacy_cache_name("v1-ssh%3Akey%40example"), "versioned name");
-        assert!(!is_legacy_cache_name("notes backup 50% off"), "stray sequence");
-        assert!(!is_legacy_cache_name("50% off"), "stray sequence with space");
+        assert!(
+            !is_legacy_cache_name("v1-ssh%3Akey%40example"),
+            "versioned name"
+        );
+        assert!(
+            !is_legacy_cache_name("notes backup 50% off"),
+            "stray sequence"
+        );
+        assert!(
+            !is_legacy_cache_name("50% off"),
+            "stray sequence with space"
+        );
         assert!(!is_legacy_cache_name("truncated%2"), "short escape");
         assert!(!is_legacy_cache_name("bad%2Gescape"), "non-hex escape");
-        assert!(!is_legacy_cache_name("under_score%2Fkey"), "underscore is encoded in the legacy scheme");
+        assert!(
+            !is_legacy_cache_name("under_score%2Fkey"),
+            "underscore is encoded in the legacy scheme"
+        );
         // Pure-alphanumeric names are valid per the encoding alphabet but
         // carry no escape → must never match (R3.F1: user files such as
         // 'gpg' or 'backup1' could otherwise be swept from the config dir).
         assert!(!is_legacy_cache_name("gpg"), "pure-alnum name");
-        assert!(!is_legacy_cache_name("backup1"), "pure-alnum name with digit");
+        assert!(
+            !is_legacy_cache_name("backup1"),
+            "pure-alnum name with digit"
+        );
         assert!(!is_legacy_cache_name("2024"), "pure-digit name");
         assert!(!is_legacy_cache_name("README"), "pure-alnum uppercase name");
     }

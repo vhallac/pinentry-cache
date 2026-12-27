@@ -1,22 +1,22 @@
-use aes_gcm::{Aes256Gcm, Key, Nonce, KeyInit};
 use aes_gcm::aead::Aead;
+use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
 use base64::prelude::*;
 use bincode::config::standard as bincode_standard;
 use bincode::serde::{decode_from_slice, encode_to_vec as bincode_encode_to_vec};
 use hmac::Hmac;
 use log::{error, info};
-use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use pbkdf2::pbkdf2;
+use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use rand::RngCore;
+use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use serde::{Serialize, Deserialize};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use std::path::{Path, PathBuf};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tinyfiledialogs::password_box;
+use tokio::fs;
 use tokio::io::{self, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::fs;
 
 use crate::cache_dir;
 use crate::config::get_cache_duration_minutes;
@@ -31,17 +31,17 @@ const CACHE_FILE_MODE: u32 = 0o600;
 #[cfg(test)]
 const TEST_WRAPPING_PASSWORD: &str = "test wrapping password";
 
-#[derive(Serialize,Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct PinInfo {
     expire_at: u64,
-    encrypted_pin: Vec<u8>
+    encrypted_pin: Vec<u8>,
 }
 
-#[derive(Serialize,Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct EncryptedPin {
     pin: Vec<u8>,
     salt: [u8; SALT_LEN],
-    nonce: [u8; AES_GCM_NONCE_LEN]
+    nonce: [u8; AES_GCM_NONCE_LEN],
 }
 
 fn ask_password(title: &str, key_info: &str) -> Option<String> {
@@ -108,9 +108,9 @@ pub async fn cache_pin(key_info: &str, pin: &str) -> Result<()> {
                 save_encrypted_pin(&enc_data, key_cache_file.as_path()).await?;
                 info!(r#"Added passphrase for key "{key_info}" to cache."#);
                 Ok(())
-            },
-            Err(e) => Err(e)
-        }
+            }
+            Err(e) => Err(e),
+        };
     } else {
         return Err(io::Error::new(io::ErrorKind::Other, "canceled"));
     }
@@ -136,18 +136,26 @@ async fn save_encrypted_pin(data: &EncryptedPin, path: &Path) -> Result<()> {
     file.set_permissions(std::fs::Permissions::from_mode(CACHE_FILE_MODE))?;
     let mut file = fs::File::from_std(file);
 
-    let bin_data = bincode_encode_to_vec(data, bincode_standard())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("Failed to serialize data: {e}")))?;
+    let bin_data = bincode_encode_to_vec(data, bincode_standard()).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Failed to serialize data: {e}"),
+        )
+    })?;
 
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    let expire_at = now + Duration::from_secs(60u64*(get_cache_duration_minutes() as u64));
+    let expire_at = now + Duration::from_secs(60u64 * (get_cache_duration_minutes() as u64));
     let pin_info = PinInfo {
         expire_at: expire_at.as_secs(),
-        encrypted_pin: bin_data
+        encrypted_pin: bin_data,
     };
 
-    let bin_pin_info = bincode_encode_to_vec(&pin_info, bincode_standard())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("Failed to serialize passphrase info: {e}")))?;
+    let bin_pin_info = bincode_encode_to_vec(&pin_info, bincode_standard()).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Failed to serialize passphrase info: {e}"),
+        )
+    })?;
     let b64_pin_info = BASE64_STANDARD.encode(&bin_pin_info);
 
     file.write_all(b64_pin_info.as_bytes()).await?;
@@ -172,7 +180,10 @@ fn temp_write_path(path: &Path) -> PathBuf {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("cache-entry");
-    path.with_file_name(format!("{file_name}.tmp.{:016x}", u64::from_le_bytes(suffix)))
+    path.with_file_name(format!(
+        "{file_name}.tmp.{:016x}",
+        u64::from_le_bytes(suffix)
+    ))
 }
 
 /// Review R1.F5: reap orphaned `*.tmp.*` siblings left behind when a process
@@ -244,10 +255,17 @@ pub async fn read_cached_pin(key_info: &str) -> io::Result<String> {
 }
 
 async fn do_read_cached_pin(key_info: &str, key_cache_file: &Path) -> io::Result<String> {
-    let pin_info = load_encrypted_pin(key_cache_file).await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to read cached passphrase file: {e}")))?;
+    let pin_info = load_encrypted_pin(key_cache_file).await.map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::Other,
+            format!("Failed to read cached passphrase file: {e}"),
+        )
+    })?;
 
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     if pin_info.expire_at >= now {
         // Fail-closed rule (issue #1): decrypting requires the per-login-session
         // keyring secret. On failure the caller deletes the stale file and
@@ -261,12 +279,24 @@ async fn do_read_cached_pin(key_info: &str, key_cache_file: &Path) -> io::Result
         };
 
         if let Some(password) = ask_password("Decrypt cached passphrase", key_info) {
+            let encrypted_pin = decode_from_slice::<EncryptedPin, _>(
+                pin_info.encrypted_pin.as_slice(),
+                bincode_standard(),
+            )
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("Failed to deserialize passphrase cache file: {e}"),
+                )
+            })?
+            .0;
 
-            let encrypted_pin = decode_from_slice::<EncryptedPin, _>(pin_info.encrypted_pin.as_slice(), bincode_standard())
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to deserialize passphrase cache file: {e}")))?.0;
-
-            let pin = decrypt_pin(&password, &encrypted_pin, &diversifier)
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to decrypt cached passphrase file: {e}")))?;
+            let pin = decrypt_pin(&password, &encrypted_pin, &diversifier).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("Failed to decrypt cached passphrase file: {e}"),
+                )
+            })?;
 
             info!(r#"Passphrase for key "{key_info}" was successfully read from cache."#);
             return Ok(pin.trim().to_string());
@@ -278,7 +308,10 @@ async fn do_read_cached_pin(key_info: &str, key_cache_file: &Path) -> io::Result
         info!(r#"Cached passphrase for key "{key_info}" expired."#);
     }
 
-    Err(io::Error::new(io::ErrorKind::Other, "cached passphrase invalid or expired"))
+    Err(io::Error::new(
+        io::ErrorKind::Other,
+        "cached passphrase invalid or expired",
+    ))
 }
 
 async fn load_encrypted_pin(path: &Path) -> Result<PinInfo> {
@@ -288,15 +321,28 @@ async fn load_encrypted_pin(path: &Path) -> Result<PinInfo> {
 
     file.read_to_end(&mut buf).await?;
 
-    let b64_str = String::from_utf8(buf)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to read passphrase cache file: {e}")))?;
+    let b64_str = String::from_utf8(buf).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::Other,
+            format!("Failed to read passphrase cache file: {e}"),
+        )
+    })?;
 
-    let bin_data = BASE64_STANDARD.decode(&b64_str)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to decode passphrase cache file: {e}")))?;
+    let bin_data = BASE64_STANDARD.decode(&b64_str).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::Other,
+            format!("Failed to decode passphrase cache file: {e}"),
+        )
+    })?;
 
     decode_from_slice::<PinInfo, _>(&bin_data, bincode_standard())
         .map(|(v, _)| v)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to deserialize passphrase cache file: {e}")))
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::Other,
+                format!("Failed to deserialize passphrase cache file: {e}"),
+            )
+        })
 }
 
 fn encrypt_pin(password: &str, pin: &str, diversifier: &[u8]) -> Result<EncryptedPin> {
@@ -317,17 +363,24 @@ fn encrypt_pin(password: &str, pin: &str, diversifier: &[u8]) -> Result<Encrypte
         &kdf_salt,
         PBKDF2_ITERATIONS,
         &mut derived_key,
-    ).map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to derive key to secure pin: {e}")))?;
+    )
+    .map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::Other,
+            format!("Failed to derive key to secure pin: {e}"),
+        )
+    })?;
 
     // Encrypt it
     let key = Key::<Aes256Gcm>::from_slice(&derived_key);
     let cipher = Aes256Gcm::new(key);
     let nonce = Nonce::from_slice(&nonce_bytes);
-    cipher.encrypt(nonce, pin.as_bytes())
+    cipher
+        .encrypt(nonce, pin.as_bytes())
         .map(|ciphertext| EncryptedPin {
             pin: ciphertext,
             salt,
-            nonce: nonce_bytes
+            nonce: nonce_bytes,
         })
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to encrypt pin: {e}")))
 }
@@ -342,13 +395,20 @@ fn decrypt_pin(password: &str, encrypted_pin: &EncryptedPin, diversifier: &[u8])
         &kdf_salt,
         PBKDF2_ITERATIONS,
         &mut derived_key,
-    ).map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to derive key to secure pin: {e}")))?;
+    )
+    .map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::Other,
+            format!("Failed to derive key to secure pin: {e}"),
+        )
+    })?;
 
     // Encrypt pin
     let key = Key::<Aes256Gcm>::from_slice(&derived_key);
     let cipher = Aes256Gcm::new(key);
     let nonce = Nonce::from_slice(&encrypted_pin.nonce);
-    cipher.decrypt(nonce, encrypted_pin.pin.as_ref())
+    cipher
+        .decrypt(nonce, encrypted_pin.pin.as_ref())
         .map(|plaintext| String::from_utf8(plaintext).unwrap_or_default())
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to decrypt pin: {e}")))
 }
@@ -387,8 +447,8 @@ mod tests {
     #[test]
     fn kdf_diversified_roundtrip_with_same_secret() {
         let diversifier = vec![0xA5u8; 32];
-        let encrypted = encrypt_pin(WRAPPING_PASSWORD, PIN, &diversifier)
-            .expect("encrypt must succeed");
+        let encrypted =
+            encrypt_pin(WRAPPING_PASSWORD, PIN, &diversifier).expect("encrypt must succeed");
         let decrypted = decrypt_pin(WRAPPING_PASSWORD, &encrypted, &diversifier)
             .expect("decrypt with same secret must succeed");
         assert_eq!(decrypted, PIN);
@@ -402,8 +462,8 @@ mod tests {
     fn kdf_cross_secret_failure() {
         let secret_a = vec![0x11u8; 32];
         let secret_b = vec![0x22u8; 32];
-        let encrypted = encrypt_pin(WRAPPING_PASSWORD, PIN, &secret_a)
-            .expect("encrypt must succeed");
+        let encrypted =
+            encrypt_pin(WRAPPING_PASSWORD, PIN, &secret_a).expect("encrypt must succeed");
         let result = decrypt_pin(WRAPPING_PASSWORD, &encrypted, &secret_b);
         assert!(
             result.is_err(),
@@ -416,8 +476,8 @@ mod tests {
     #[test]
     fn kdf_wrong_password_fails() {
         let diversifier = vec![0x7Eu8; 32];
-        let encrypted = encrypt_pin(WRAPPING_PASSWORD, PIN, &diversifier)
-            .expect("encrypt must succeed");
+        let encrypted =
+            encrypt_pin(WRAPPING_PASSWORD, PIN, &diversifier).expect("encrypt must succeed");
         let result = decrypt_pin("wrong-password", &encrypted, &diversifier);
         assert!(result.is_err(), "wrong wrapping password must not decrypt");
     }
@@ -470,10 +530,19 @@ mod tests {
         )
         .expect("write config");
 
-        let saved = std::env::var("XDG_CACHE_HOME").ok().map(|v| ("XDG_CACHE_HOME".to_string(), Some(std::ffi::OsString::from(v))));
+        let saved = std::env::var("XDG_CACHE_HOME").ok().map(|v| {
+            (
+                "XDG_CACHE_HOME".to_string(),
+                Some(std::ffi::OsString::from(v)),
+            )
+        });
         std::env::set_var("XDG_CACHE_HOME", &cache);
         std::env::set_var("XDG_CONFIG_HOME", &config);
-        EnvGuard { dir, saved, _lock: guard }
+        EnvGuard {
+            dir,
+            saved,
+            _lock: guard,
+        }
     }
 
     impl Drop for EnvGuard {
@@ -559,7 +628,9 @@ mod tests {
         let _env = setup_isolated_env();
         let dir = temp_dir();
         let cache_dir = dir.join("pinentry-cache");
-        fs::create_dir_all(&cache_dir).await.expect("create broad dir");
+        fs::create_dir_all(&cache_dir)
+            .await
+            .expect("create broad dir");
         fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o755))
             .await
             .expect("chmod 755");
@@ -633,11 +704,8 @@ mod tests {
                 } else {
                     cache_home.parent().expect("pre-existing test directory")
                 };
-                std::fs::set_permissions(
-                    existing_ancestor,
-                    std::fs::Permissions::from_mode(0o755),
-                )
-                .expect("set pre-existing ancestor mode");
+                std::fs::set_permissions(existing_ancestor, std::fs::Permissions::from_mode(0o755))
+                    .expect("set pre-existing ancestor mode");
 
                 if !parent_present {
                     fs::remove_dir(cache_home)
@@ -689,10 +757,13 @@ mod tests {
                 let pin_info_bytes = BASE64_STANDARD
                     .decode(encoded)
                     .expect("cache entry must be base64");
-                let pin_info: PinInfo =
-                    decode_from_slice(&pin_info_bytes, bincode_standard()).expect("decode pin info").0;
-                let encrypted: EncryptedPin = decode_from_slice(&pin_info.encrypted_pin, bincode_standard())
-                    .expect("decode encrypted pin").0;
+                let pin_info: PinInfo = decode_from_slice(&pin_info_bytes, bincode_standard())
+                    .expect("decode pin info")
+                    .0;
+                let encrypted: EncryptedPin =
+                    decode_from_slice(&pin_info.encrypted_pin, bincode_standard())
+                        .expect("decode encrypted pin")
+                        .0;
                 let diversifier = get_diversifier().expect("test diversifier");
                 let decrypted = decrypt_pin(TEST_WRAPPING_PASSWORD, &encrypted, &diversifier)
                     .expect("cache entry must decrypt");
@@ -714,7 +785,9 @@ mod tests {
             .expect("chmod dir");
 
         let entry = cache_dir.join("some-key");
-        fs::write(&entry, b"stale-broad-content").await.expect("write stale file");
+        fs::write(&entry, b"stale-broad-content")
+            .await
+            .expect("write stale file");
         fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o666))
             .await
             .expect("chmod broad file");
@@ -725,9 +798,16 @@ mod tests {
             .expect("rewrite must succeed");
 
         assert_eq!(current_mode(&entry), 0o600, "rewritten file must be 0600");
-        assert_ne!(inode_of(&entry), old_inode, "rewrite must use a fresh inode");
+        assert_ne!(
+            inode_of(&entry),
+            old_inode,
+            "rewrite must use a fresh inode"
+        );
         let content = fs::read_to_string(&entry).await.expect("read back");
-        assert!(!content.contains("stale-broad-content"), "old content must be gone");
+        assert!(
+            !content.contains("stale-broad-content"),
+            "old content must be gone"
+        );
         let _ = fs::remove_dir_all(&dir).await;
     }
 
@@ -766,30 +846,45 @@ mod tests {
         let _env = setup_isolated_env();
         let dir = temp_dir();
         let cache_dir = dir.join("pinentry-cache");
-        fs::create_dir_all(&cache_dir).await.expect("create cache dir");
+        fs::create_dir_all(&cache_dir)
+            .await
+            .expect("create cache dir");
 
         // Old orphan: simulates a temp file left by a killed process.
         let old_tmp = cache_dir.join("some-key.tmp.0000000000000001");
-        fs::write(&old_tmp, b"orphaned").await.expect("seed old tmp");
+        fs::write(&old_tmp, b"orphaned")
+            .await
+            .expect("seed old tmp");
         // Backdate it well past STALE_TEMP_AGE.
-        backdate_mtime(&old_tmp,
-            std::time::SystemTime::now() - std::time::Duration::from_secs(3600));
+        backdate_mtime(
+            &old_tmp,
+            std::time::SystemTime::now() - std::time::Duration::from_secs(3600),
+        );
 
         // Fresh orphan: within the age window — must NOT be reaped.
         let fresh_tmp = cache_dir.join("some-key.tmp.0000000000000002");
-        fs::write(&fresh_tmp, b"live-writer-temp").await.expect("seed fresh tmp");
+        fs::write(&fresh_tmp, b"live-writer-temp")
+            .await
+            .expect("seed fresh tmp");
 
         // A live cache entry (no .tmp. shape) — must never be reaped even
         // though it is old; guards against over-broad sweeping.
         let live_entry = cache_dir.join("v1-ssh%3Akey%40example");
-        fs::write(&live_entry, b"current-entry").await.expect("seed entry");
-        backdate_mtime(&live_entry,
-            std::time::SystemTime::now() - std::time::Duration::from_secs(7200));
+        fs::write(&live_entry, b"current-entry")
+            .await
+            .expect("seed entry");
+        backdate_mtime(
+            &live_entry,
+            std::time::SystemTime::now() - std::time::Duration::from_secs(7200),
+        );
 
         reap_stale_temp_files(&cache_dir);
 
         assert!(!old_tmp.exists(), "stale temp file must be reaped");
-        assert!(fresh_tmp.exists(), "fresh temp file of a live writer must survive");
+        assert!(
+            fresh_tmp.exists(),
+            "fresh temp file of a live writer must survive"
+        );
         assert!(live_entry.exists(), "live cache entry must never be reaped");
         let _ = fs::remove_dir_all(&dir).await;
     }
@@ -798,12 +893,17 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn backdate_mtime(path: &std::path::Path, when: std::time::SystemTime) {
         use std::ffi::CString;
-        let secs = when.duration_since(std::time::UNIX_EPOCH).expect("after epoch").as_secs() as libc::time_t;
-        let times = [libc::timespec { tv_sec: secs, tv_nsec: 0 }; 2];
-        let c_path = CString::new(path.as_os_str().to_string_lossy().as_bytes()).expect("path without NUL");
-        let rc = unsafe {
-            libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0)
-        };
+        let secs = when
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after epoch")
+            .as_secs() as libc::time_t;
+        let times = [libc::timespec {
+            tv_sec: secs,
+            tv_nsec: 0,
+        }; 2];
+        let c_path =
+            CString::new(path.as_os_str().to_string_lossy().as_bytes()).expect("path without NUL");
+        let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0) };
         assert_eq!(rc, 0, "utimensat failed for {:?}", path);
     }
 

@@ -14,8 +14,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-
-use config::{Config,File};
+use config::{Config, File};
 use once_cell::sync::Lazy;
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -28,9 +27,7 @@ struct Settings {
     log_level: Option<String>,
 }
 
-static CONFIG: Lazy<Settings> = Lazy::new(|| {
-    read_config()
-});
+static CONFIG: Lazy<Settings> = Lazy::new(|| read_config());
 
 pub fn get_pinentry_program() -> &'static str {
     &CONFIG.pinentry_program
@@ -47,7 +44,7 @@ pub fn get_log_file() -> &'static Option<String> {
 pub fn get_log_level() -> String {
     match CONFIG.log_level.clone() {
         Some(level) => level,
-        _ => "error".to_string()
+        _ => "error".to_string(),
     }
 }
 
@@ -59,11 +56,9 @@ fn read_config() -> Settings {
             cb = cb.add_source(File::with_name(&cfg_file).required(false));
         }
     }
-    let cfg = cb.build()
-        .expect("Failed to read configuration");
+    let cfg = cb.build().expect("Failed to read configuration");
 
-    cfg.try_deserialize()
-        .expect("Failed to read configuration")
+    cfg.try_deserialize().expect("Failed to read configuration")
 }
 
 fn config_files() -> impl Iterator<Item = PathBuf> {
